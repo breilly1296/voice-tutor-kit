@@ -22,9 +22,9 @@ import anthropic
 from . import attachments, config, cost, other, plan, store
 from .log import log
 from .materials import FileIndex, MaterialIndex
-from .prompts import (DISCUSSION_END_NOTE, DISCUSSION_START_NOTE, OVERLAP_NOTE, SESSION_END_NOTE, SESSION_START_NOTE,
+from .prompts import (OVERLAP_NOTE, clock_note, end_note, start_note, timed,
                       build_system)
-from .tools import DISCUSSION_TOOLS, LISTEN_TOOL, PLAN_TOOLS, TOOL_STATUS, TOOLS, ToolContext, render_board
+from .tools import DISCUSSION_TOOLS, KIND_TOOLS, LISTEN_TOOL, PLAN_TOOLS, TOOL_STATUS, TOOLS, ToolContext, render_board
 
 _client: anthropic.AsyncAnthropic | None = None
 MAX_STEPS_PER_TURN = 14
@@ -166,14 +166,19 @@ class TutorSession:
         ]
         # A book club is talked about, not tutored: no plan, tracker or answer counts, and its writing ideas.
         self.discussion = store.is_discussion(subject)
-        study_plan = None if self.discussion else plan.current(subject_id)
-        course = None if self.discussion else plan.load_course(subject_id)
+        # ...and the other kinds (kinds.py) are each run by instructions of their own, with the tracker and no plan.
+        self.style = subject.get("style") or ""
+        practice = self.style in store.PRACTICE
+        study_plan = None if self.discussion or practice else plan.current(subject_id)
+        course = None if self.discussion or practice else plan.load_course(subject_id)
         self.task_id = task_id
         self.plan_tools = bool(study_plan)
         # The system prompt and the tool definitions are fixed for the whole session, and saved with it:
         # the prompt cache and the tutor's earlier thinking are both tied to them staying exactly the same.
         if self.discussion:
             self.tool_defs = DISCUSSION_TOOLS
+        elif practice:
+            self.tool_defs = KIND_TOOLS
         else:
             self.tool_defs = TOOLS + PLAN_TOOLS if study_plan else TOOLS
         self.system = build_system(
@@ -183,6 +188,7 @@ class TutorSession:
             book=plan.is_book(study_plan),
             discussion=self.discussion,
             ideas=store.load_ideas(subject_id) if self.discussion else None,
+            style=self.style,
         )
         self.tools = ToolContext(
             subject_id=subject_id,
@@ -203,7 +209,7 @@ class TutorSession:
     def _state(self) -> dict:
         return {
             "subject_id": self.subject_id, "id": self.id, "started": self.started, "focus": self.focus,
-            "task_id": self.task_id, "plan_tools": self.plan_tools, "discussion": self.discussion,
+            "task_id": self.task_id, "plan_tools": self.plan_tools, "discussion": self.discussion, "style": self.style,
             "system": self.system,
             "tools": self.tool_defs,
             "messages": [{**m, "content": _plain(m["content"])} for m in self.messages],
@@ -247,6 +253,8 @@ class TutorSession:
             self.active_s, self.running_since, self.stopped_at = 0.0, self.started, None
         self.plan_tools = bool(state.get("plan_tools"))
         self.discussion = bool(state.get("discussion"))
+        # (Sessions saved before there were other kinds are a course's or a book club's.)
+        self.style = state.get("style") or ("discussion" if self.discussion else "")
         # Sessions saved before tool definitions were kept with them fall back to today's definitions.
         self.tool_defs = state.get("tools") or (TOOLS + PLAN_TOOLS if self.plan_tools else TOOLS)
         subject_id = self.subject_id
@@ -575,7 +583,7 @@ class TutorSession:
         self._drop_unanswered_end()
         self.ending = kind == "end"
         if kind == "start":
-            content = DISCUSSION_START_NOTE if self.discussion else SESSION_START_NOTE
+            content = start_note(self.style)
             if text.strip():
                 content += "\n" + text.strip()
             self._add_user(content)
@@ -590,7 +598,7 @@ class TutorSession:
             self._add_user(text.strip() or "[The learner pressed End session.]")
             # Operator instruction for this turn only; keeps the cached prefix intact.
             self.messages.append({"role": "system",
-                                  "content": DISCUSSION_END_NOTE if self.discussion else SESSION_END_NOTE})
+                                  "content": end_note(self.style)})
         else:
             content = text.strip()
             if interrupted_after.strip():
@@ -600,6 +608,9 @@ class TutorSession:
                 )
             elif overlapped and content:
                 content = OVERLAP_NOTE + "\n" + content
+            if content and timed(self.style):
+                # A rehearsal: the audience times the talk by the clock on each piece of it.
+                content = clock_note(self.elapsed()) + "\n" + content
             attached = [m for m in await asyncio.to_thread(
                 lambda: [attachments.load(self.subject_id, self.id, f) for f in (files or [])]) if m]
             if attached:

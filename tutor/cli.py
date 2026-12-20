@@ -53,8 +53,10 @@ def main(argv=None) -> int:
     n = sub.add_parser("new", help="Create a subject")
     n.add_argument("name")
     n.add_argument("--description", default="", help="Course, exam, textbook: context for the tutor")
-    n.add_argument("--style", default="", choices=["", store.DISCUSSION],
-                   help="'discussion' for a book club: open conversation and writing ideas, no tutoring or tracker")
+    n.add_argument("--style", default="", choices=list(store.STYLES),
+                   help="'discussion' for a book club (open conversation and writing ideas, no tutoring or tracker); "
+                        "'language', 'interview', 'teach-back' or 'rehearsal' for those kinds of practice")
+    n.add_argument("--language", default="", help="For language practice: the language's code, e.g. es-ES")
     a = sub.add_parser("add", help="Add study material files (PDF, TXT, MD) to a subject")
     a.add_argument("subject")
     a.add_argument("files", nargs="+", type=Path)
@@ -76,8 +78,12 @@ def main(argv=None) -> int:
                 print(f"    {m['name']} ({m['page_count']} pages)")
         return 0
     if args.cmd == "new":
-        s = store.create_subject(args.name, args.description, args.style)
-        kind = " (a book club)" if store.is_discussion(s) else ""
+        try:
+            s = store.create_subject(args.name, args.description, args.style, args.language)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
+        kind = " (a book club)" if store.is_discussion(s) else f" ({s['style']})" if s.get("style") else ""
         print(f"Created subject '{s['name']}'{kind} with id: {s['id']}")
         return 0
     try:

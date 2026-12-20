@@ -813,12 +813,14 @@ async def voice_speak(body: SpeakRequest):
 class NewSubject(BaseModel):
     name: str
     description: str = ""
-    style: str = ""  # "discussion" for a book club
+    style: str = ""  # "discussion" for a book club, or one of store.PRACTICE (see kinds.py)
+    language: str = Field(default="", max_length=20)  # the language spoken in its sessions, if not the one in Settings
 
 
 class SubjectPatch(BaseModel):
     name: str | None = None
     description: str | None = None
+    language: str | None = Field(default=None, max_length=20)
 
 
 class TopicEdit(BaseModel):
@@ -837,7 +839,7 @@ def subjects():
 @app.post("/api/subjects")
 def new_subject(body: NewSubject):
     try:
-        return store.create_subject(body.name, body.description, body.style)
+        return store.create_subject(body.name, body.description, body.style, body.language)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -859,7 +861,10 @@ async def subject_detail(subject_id: str):
 @app.patch("/api/subjects/{subject_id}")
 def patch_subject(subject_id: str, body: SubjectPatch):
     _subject_or_404(subject_id)
-    return store.update_subject(subject_id, body.name, body.description)
+    try:
+        return store.update_subject(subject_id, body.name, body.description, body.language)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.delete("/api/subjects/{subject_id}")

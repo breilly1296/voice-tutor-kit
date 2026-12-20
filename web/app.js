@@ -211,9 +211,26 @@ const FREE = "free:";
 const synth = window.speechSynthesis || null;
 const free = { voices: [] };
 
+// The language spoken in the sessions of the subject on show: its own, if it has one (language practice),
+// otherwise the one in Settings. The microphone and the free voices go by this.
+const speechLang = () => state.detail?.subject?.language || settings.lang || "en-US";
+
+// The kinds of subject other than a course and a book club (tutor/kinds.py), in the page's words: what the box
+// above the conversation asks for, and what "About it" is for when one is made.
+const KINDS = {
+  language: { focus: "What to talk about or practise (optional), e.g. ordering in a restaurant, or the past tense",
+    about: "Your level, why you're learning it, what you find hard…" },
+  interview: { focus: "What to practise (optional), e.g. behavioural questions, or a full mock interview",
+    about: "The role or exam, who it's with, the date, what worries you…" },
+  "teach-back": { focus: "What you'll explain (optional), e.g. how deferred tax arises",
+    about: "The course or subject you're studying, and the exam if there is one…" },
+  rehearsal: { focus: "What to run (optional), e.g. the whole talk, or just the opening",
+    about: "What the talk is, who it's for, how long you have, the date…" },
+};
+
 function loadFreeVoices() {
   if (!synth) return;
-  const want = (settings.lang || "en-US").toLowerCase(), base = want.split("-")[0];
+  const want = speechLang().toLowerCase(), base = want.split("-")[0];
   const rank = (v) => (v.lang.toLowerCase().replace("_", "-") === want ? 0 : 1) + (v.localService ? 0 : 2);
   free.voices = synth.getVoices().filter((v) => v.lang.toLowerCase().startsWith(base))
     .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
@@ -703,7 +720,7 @@ function localOnlyMessage(lang) {
 }
 
 function startRecognition() {
-  const lang = settings.lang || "en-US";
+  const lang = speechLang();
   const local = localSpeech(lang);
   if (local === "checking") return; // listening starts when the check is done
   if (local !== "available" && !settings.cloudSpeech) {
@@ -945,7 +962,7 @@ function applyTerms(rec) {
 async function setTerms(on) {
   const hint = $("#termsHint");
   if (on) {
-    const lang = settings.lang || "en-US";
+    const lang = speechLang();
     try {
       let status = await SR.available({ langs: [lang], processLocally: true });
       if (status === "downloadable" || status === "downloading") {
@@ -1781,7 +1798,7 @@ async function loadSubjects() {
 // files only, and it survives a dropped connection (Claude reading a scanned book can take many minutes).
 async function refreshDetail(watching = false) {
   clearTimeout(state.jobsTimer);
-  if (!state.subjectId) { state.detail = null; renderProgress(); renderMaterials(); renderPlan(); return; }
+  if (!state.subjectId) { state.detail = null; followSpeechLang(); renderProgress(); renderMaterials(); renderPlan(); return; }
   const again = () => { state.jobsTimer = setTimeout(() => refreshDetail(true), 3000); };
   try {
     state.detail = await api(`/api/subjects/${state.subjectId}`);
@@ -1790,6 +1807,7 @@ async function refreshDetail(watching = false) {
     again();
     return;
   }
+  followSpeechLang();
   if (watching !== true) renderProgress();
   renderMaterials();
   if (state.detail.jobs.some((j) => j.status === "processing" || j.status === "reading")) again();
@@ -1834,7 +1852,7 @@ function renderProgress() {
   $("#ideasPanel").classList.toggle("hidden", !disc);
   $("#focusInput").placeholder = disc
     ? "What you'd like to talk about (optional), e.g. Francesca, or why Ulysses is in Hell"
-    : "Today's focus (optional), e.g. F2-M3 Thayer simulation, or 'quiz me on treasury stock'";
+    : KINDS[d?.subject?.style]?.focus || "Today's focus (optional), e.g. F2-M3 Thayer simulation, or 'quiz me on treasury stock'";
   if (!d) return;
   const p = d.progress;
   if (disc) renderIdeas(d);
@@ -1944,6 +1962,11 @@ function showDescription(d) {
   const box = $("#subjectDesc");
   const saved = d?.subject.description || "", id = d?.subject.id || null;
   if (state.descOf !== id || box.value === state.descSaved) box.value = saved;
+  // A language subject's language can be changed here too.
+  const lang = d?.subject.language || "";
+  $("#subjectLangRow").classList.toggle("hidden", d?.subject.style !== "language");
+  if (state.descOf !== id || $("#subjectLang").value === state.langSaved) $("#subjectLang").value = lang;
+  state.langSaved = lang;
   state.descOf = id;
   state.descSaved = saved;
 }
@@ -2287,7 +2310,7 @@ async function saveKeys(e) {
 
 // Where your voice is turned into text, in Settings under the online-service switch.
 function showSpeechHint() {
-  const lang = settings.lang || "en-US";
+  const lang = speechLang();
   let text;
   if (!SR) text = "This browser has no speech recognition: type instead.";
   else if (!localSupported()) {
@@ -2303,7 +2326,21 @@ function showSpeechHint() {
   } else {
     text = "Speech is recognised on this device (a language pack is downloaded once, when the mic first starts).";
   }
+  if (state.detail?.subject?.language) text += ` (This subject has a language of its own, ${lang}, used in place of the one above.)`;
   $("#speechHint").textContent = text;
+}
+
+// The subject on show changed, or its language did: the free voices on offer and the recognizer follow it.
+function followSpeechLang() {
+  const lang = speechLang();
+  if (state.spokenLang === lang) return;
+  const first = state.spokenLang === undefined;
+  state.spokenLang = lang;
+  if (first && lang === (settings.lang || "en-US")) return; // as the page started: nothing to change
+  loadFreeVoices();
+  fillVoices();
+  if (listen.localStatus === "unavailable") listen.localLang = ""; // another language: check for it afresh
+  showSpeechHint();
 }
 
 function readSettings() {
@@ -2915,12 +2952,24 @@ function wire() {
   $("#keysLaterBtn").addEventListener("click", () => $("#keysDlg").close());
   $("#testVoiceBtn").addEventListener("click", () => speakWhole("Let's look at this together. What do you think the first step is?"));
 
-  $("#newSubjectBtn").addEventListener("click", () => { $("#subjectForm").reset(); $("#subjectDlg").showModal(); });
+  // The boxes for the kind picked: language practice asks which language, and "About it" says what helps.
+  const showKind = () => {
+    const kind = $("#newSubjectStyle").value, isLang = kind === "language";
+    $("#newSubjectLangRow").classList.toggle("hidden", !isLang);
+    $("#newSubjectLang").required = isLang;
+    $("#newSubjectDesc").placeholder = KINDS[kind]?.about || (kind === "discussion"
+      ? "The book, the translation or edition, what you want from talking about it…" : "Course, exam, textbook, exam date…");
+    $("#newSubjectName").placeholder = { language: "e.g. Spanish", interview: "e.g. Analyst interview at Acme",
+      "teach-back": "e.g. Biology, taught back", rehearsal: "e.g. Conference talk" }[kind] || (kind === "discussion" ? "e.g. Inferno" : "e.g. CPA FAR");
+  };
+  $("#newSubjectStyle").addEventListener("change", showKind);
+  $("#newSubjectBtn").addEventListener("click", () => { $("#subjectForm").reset(); showKind(); $("#subjectDlg").showModal(); });
   $("#subjectDlg").addEventListener("close", async () => {
     if ($("#subjectDlg").returnValue !== "create") return;
     try {
       const s = await api("/api/subjects", { method: "POST", json: { name: $("#newSubjectName").value,
-        description: $("#newSubjectDesc").value, style: $("#newSubjectStyle").value } });
+        description: $("#newSubjectDesc").value, style: $("#newSubjectStyle").value,
+        language: $("#newSubjectStyle").value === "language" ? $("#newSubjectLang").value.trim() : "" } });
       state.subjectId = s.id;
       localStorage.setItem("tutor.subject", s.id);
       await loadSubjects();
@@ -2957,8 +3006,13 @@ function wire() {
 
   $("#saveDescBtn").addEventListener("click", async () => {
     if (!state.subjectId) return;
-    await api(`/api/subjects/${state.subjectId}`, { method: "PATCH", json: { description: $("#subjectDesc").value } });
+    const json = { description: $("#subjectDesc").value };
+    if (state.detail?.subject.style === "language") json.language = $("#subjectLang").value.trim();
+    try {
+      await api(`/api/subjects/${state.subjectId}`, { method: "PATCH", json });
+    } catch (err) { $("#descSaved").textContent = err.message; return; }
     $("#descSaved").textContent = "Saved. Applies from the next session.";
+    if ("language" in json) refreshDetail().catch(() => {});
   });
   $("#materialInput").addEventListener("change", async (e) => {
     if (!state.subjectId || !e.target.files.length) return;

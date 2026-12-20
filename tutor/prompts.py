@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date
 
 from . import plan
+from .kinds import KINDS, REHEARSAL
 from .store import STATUSES
 
 TUTOR_ROLE = """\
@@ -300,13 +301,61 @@ def _build_discussion(subject: dict, progress: dict, materials: list[dict], focu
                         _notebook_block(progress, ideas), session])
 
 
+def _build_kind(style: str, subject: dict, progress: dict, materials: list[dict], focus: str) -> str:
+    """The instructions for one of the other kinds of subject (kinds.py): its own role, then the same parts a
+    course is given, without a plan or a course map."""
+    about = f"# Subject\n\n{subject['name']}"
+    if subject.get("description"):
+        about += f"\n\n{subject['description']}"
+    if subject.get("language"):
+        about += (f"\n\nThe language of these sessions: {subject['language']}. The learner's microphone and your "
+                  "voice are both set to it.")
+    today = plan.study_date()
+    session = f"# This session\n\nToday is {today.strftime('%A, %B')} {today.day}, {today.year}."
+    if today != date.today():
+        session += " It is past midnight; this still counts as that day."
+    if focus.strip():
+        session += f"\nWhat the learner wants from today: {focus.strip()}"
+    else:
+        session += "\nThe learner didn't say what they want from today; pick up from where you left off."
+    if not materials:
+        files = ("# The learner's materials\n\nNo files have been added yet. Work from what they tell you and from "
+                 "your own knowledge. If a file would help (a script, a list of questions, a text to talk about, "
+                 "their notes), suggest they add it on the Materials tab.\n")
+    else:
+        files = _materials_block(materials)
+    return "\n\n".join([KINDS[style]["role"], about, files, _progress_block(progress), session])
+
+
+def clock_note(seconds: float) -> str:
+    """The session clock, as a rehearsal's turns carry it (so the audience can time the talk)."""
+    m, s = divmod(int(seconds), 60)
+    return f"[App: the session clock reads {m}:{s:02d}.]"
+
+
+def start_note(style: str) -> str:
+    return KINDS[style]["start"] if style in KINDS else DISCUSSION_START_NOTE if style == "discussion" else SESSION_START_NOTE
+
+
+def end_note(style: str) -> str:
+    return KINDS[style]["end"] if style in KINDS else DISCUSSION_END_NOTE if style == "discussion" else SESSION_END_NOTE
+
+
+def timed(style: str) -> bool:
+    """Whether each of the learner's turns carries the session clock."""
+    return style == REHEARSAL
+
+
 def build_system(subject: dict, progress: dict, materials: list[dict], focus: str,
                  plan_text: str = "", course_text: str = "", book: bool = False,
-                 discussion: bool = False, ideas: list[dict] | None = None) -> list[dict]:
+                 discussion: bool = False, ideas: list[dict] | None = None, style: str = "") -> list[dict]:
     """book: the plan is a book's, worked through chapter by chapter (coached as one, not as a course platform's).
-    discussion: a book club, talked about freely with its writing ideas (no tutoring, tracker or plan)."""
+    discussion: a book club, talked about freely with its writing ideas (no tutoring, tracker or plan).
+    style: one of the other kinds of subject (kinds.py), run by instructions of its own."""
     if discussion:
         return [{"type": "text", "text": _build_discussion(subject, progress, materials, focus, ideas or [])}]
+    if style in KINDS:
+        return [{"type": "text", "text": _build_kind(style, subject, progress, materials, focus)}]
     about = f"# Subject\n\n{subject['name']}"
     if subject.get("description"):
         about += f"\n\n{subject['description']}"

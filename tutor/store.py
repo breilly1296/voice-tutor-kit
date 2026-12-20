@@ -35,7 +35,20 @@ STATUSES = [
 # discussion is a book club: an open conversation about what the learner is reading, with no quizzing and no
 # tracker, whose ideas for writing are kept in a notebook (ideas.json).
 DISCUSSION = "discussion"
-STYLES = ("", DISCUSSION)
+# The other kinds (tutor/kinds.py) are each run by instructions of their own, and keep the tracker: practice
+# in a language, practice for an interview, the learner teaching a topic back, and rehearsing a talk.
+PRACTICE = ("language", "interview", "teach-back", "rehearsal")
+STYLES = ("", DISCUSSION, *PRACTICE)
+# The language a subject is spoken in when that isn't the one in Settings (language practice): a code such as
+# "es-ES" or "ja-JP", which the page sets the microphone and the voice to.
+_LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}")
+
+
+def _language(code: str | None) -> str:
+    code = (code or "").strip()
+    if code and not _LANGUAGE.fullmatch(code):
+        raise ValueError(f"{code!r} isn't a language code. It looks like es-ES, fr-FR or ja-JP.")
+    return code
 
 _lock = threading.RLock()
 
@@ -138,13 +151,15 @@ def list_subjects() -> list[dict]:
     return out
 
 
-def create_subject(name: str, description: str = "", style: str = "") -> dict:
+def create_subject(name: str, description: str = "", style: str = "", language: str = "") -> dict:
     name = name.strip()
     if not name:
         raise ValueError("A subject needs a name.")
     style = (style or "").strip().lower()
     if style not in STYLES:
-        raise ValueError(f"Unknown style {style!r}: leave it empty for a course, or use {DISCUSSION!r} for a book club.")
+        raise ValueError(f"Unknown style {style!r}: leave it empty for a course, or use one of "
+                         f"{', '.join(s for s in STYLES if s)}.")
+    language = _language(language)
     with _lock:
         base = _slug(name)
         sid, n = base, 2
@@ -153,6 +168,8 @@ def create_subject(name: str, description: str = "", style: str = "") -> dict:
         meta = {"id": sid, "name": name, "description": description.strip(), "created": _now()}
         if style:
             meta["style"] = style
+        if language:
+            meta["language"] = language
         _write(subjects_root() / sid / "subject.json", meta)
         _write(subjects_root() / sid / "progress.json", _empty_progress())
         return meta
@@ -167,13 +184,21 @@ def is_discussion(subject: dict) -> bool:
     return (subject or {}).get("style") == DISCUSSION
 
 
-def update_subject(subject_id: str, name: str | None = None, description: str | None = None) -> dict:
+def update_subject(subject_id: str, name: str | None = None, description: str | None = None,
+                   language: str | None = None) -> dict:
+    """language: "" goes back to the language in Settings."""
+    if language is not None:
+        language = _language(language)
     with _lock:
         meta = get_subject(subject_id)
         if name is not None and name.strip():
             meta["name"] = name.strip()
         if description is not None:
             meta["description"] = description.strip()
+        if language is not None:
+            meta.pop("language", None)
+            if language:
+                meta["language"] = language
         _write(subject_dir(subject_id) / "subject.json", meta)
         return meta
 

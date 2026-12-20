@@ -37,6 +37,35 @@ What it keeps instead is a notebook of **writing ideas**. When something you say
 
 Put the text you're reading among the materials, so the tutor can quote it, plus any companion or notes you keep beside it; the subject's description is the place to say which file is which.
 
+### Other kinds of subject
+
+**New subject** offers four more kinds besides a course and a book club. Each is run by its own instructions, and each keeps the **Progress** tab's tracker, read in its own terms. None uses the study plan. What you write under **About it** matters more than for a course: it is how the tutor knows your level, your interview or your audience. Materials are optional for all four. (On the command line: `--style language --language es-ES`, `--style interview`, `--style teach-back` or `--style rehearsal`.)
+
+**Language practice.** A conversation in the language you're learning, at your level. The tutor answers what you said, uses the right form if you made a mistake, and picks out at most one or two things to correct after your turn; new words and corrections go on the board. The tracker keeps words, phrases and grammar points, from "met" to "used unprompted" to "used again another day".
+
+- Pick the language when you make the subject (a code such as `es-ES`; the box suggests the common ones). For this subject the microphone and the voice use that language in place of the one in Settings. You can change it on the Materials tab.
+- **About it:** your level, why you're learning, what you find hard.
+- The microphone is listening for that language, so anything you say in English arrives garbled. Type it instead.
+- Recognising speech on your computer needs that language's speech pack, which the browser downloads once when the mic first starts. For a language it has none for, the app offers the browser's online service (Settings).
+- A free voice has to exist for the language on your computer (Windows and macOS let you add voices in their own settings). ElevenLabs voices speak most languages.
+- The tutor gets your words as text: it can't hear your accent.
+
+**Interview practice.** The tutor is the interviewer: one question, then it listens until you've finished, follows up once or twice, and then steps out of the role to say what worked and what to change, with the outline of a stronger answer on the board. You answer again. Ask for "a full mock interview" to have it hold the feedback until the end. The tracker keeps kinds of question and how your answers are coming on.
+
+- **About it:** the role or exam, who it's with, the date. **Materials:** the job description, your CV, a list of likely questions, your notes.
+
+**Teach-back.** You do the teaching. The tutor plays a curious beginner: it asks what a term means, asks why, asks for an example, and sometimes gets it slightly wrong so that you have to put it right. It checks what you say against your materials, and steps out of the role to correct a mistake you don't catch. The tracker keeps which topics you can explain without help.
+
+- **About it:** the course or subject. **Materials:** your textbook or notes, so your explanation is checked against them.
+
+**Rehearsal.** You give your talk; the tutor says nothing until you say you've finished. Then it tells you how long it ran, what an audience would take away, and the two or three changes that would help most, with the outline as it heard it on the board. It can then play your audience and ask questions. The tracker keeps the sections of the talk and how each is going.
+
+- **About it:** what the talk is, who it's for, how long you have. **Materials:** your script, slides or notes, if you have them.
+- Hands-free mode sends your talk a pause at a time; the tutor keeps quiet through each piece. If it does speak up mid-talk, say "let me finish".
+- The tutor gets your words as text. It can't hear tone, pace, volume or "um"s, and it can't see you or your slides; it says so rather than guess. Record yourself for those.
+
+These four are new and were written without being tried on a real model: the app's tests check that each gets its instructions, its tracker and its notes, not how well it coaches. If one behaves oddly, its instructions are in `tutor/kinds.py`, in plain English, and can be edited.
+
 ### Study plan
 
 A subject with a course map (`data/subjects/<id>/course.json`: units, modules with video/MCQ/TBS counts and minutes, and exams; described under "The course map" below) gets a **Plan** tab, and the app opens on it. The plan schedules everything up to the exam date in your daily time:

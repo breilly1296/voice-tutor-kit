@@ -362,6 +362,9 @@ TOOL_STATUS = {
 LISTEN_TOOL = "keep_listening"
 
 DISCUSSION_TOOLS = [t for t in TOOLS if t["name"] in _SHARED] + [SAVE_IDEA_TOOL, DISCUSSION_SUMMARY_TOOL]
+# The other kinds of subject (kinds.py) keep the tracker like a course; the silent count of first answers is for
+# working through sets of questions, which none of them does.
+KIND_TOOLS = [t for t in TOOLS if t["name"] != "log_answer"]
 TOOL_STATUS["save_idea"] = "Noting an idea…"
 
 

@@ -94,7 +94,7 @@ To use it again another day, double-click **Start Voice Tutor** again.
 
 A subject you no longer want: **Materials** tab, **Delete subject…**. It asks first, and it moves the subject into a `deleted` folder inside the `data` folder rather than erasing it, so a mistake can be undone.
 
-There is much more: study plans, book clubs, scanned PDFs, a topic tracker, a command line. See [Using Voice Tutor](docs/using-it.md).
+There is much more: study plans, book clubs, scanned PDFs, a topic tracker, a command line, and other kinds of subject (language practice, interview practice, teaching a topic back, rehearsing a talk). See [Using Voice Tutor](docs/using-it.md).
 
 ## If something goes wrong
 

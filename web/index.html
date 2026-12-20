@@ -221,6 +221,8 @@
         <h3>About this subject</h3>
         <p class="muted small">The tutor reads this: the course, exam, textbook, exam date, anything about how you like to study.</p>
         <textarea id="subjectDesc" rows="3"></textarea>
+        <label id="subjectLangRow" class="hidden">The language you're learning (its code, such as es-ES): the microphone and the voice are set to it for this subject
+          <input id="subjectLang" list="langCodes" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         <div class="row"><button id="saveDescBtn">Save</button><span id="descSaved" class="muted small"></span>
           <div class="spacer"></div><button id="deleteSubjectBtn" class="ghost">Delete subject…</button></div>
       </div>
@@ -366,8 +368,26 @@
         <select id="newSubjectStyle">
           <option value="">A course: tutored, with questions and a topic tracker</option>
           <option value="discussion">A book club: open conversation, kept as writing ideas</option>
+          <option value="language">Language practice: conversation in a language you're learning</option>
+          <option value="interview">Interview practice: questions, your answers, then feedback</option>
+          <option value="teach-back">Teach-back: you explain a topic to a curious beginner</option>
+          <option value="rehearsal">Rehearsal: you give your talk, then get a review and questions</option>
         </select>
       </label>
+      <label id="newSubjectLangRow" class="hidden">The language you're learning
+        <input id="newSubjectLang" list="langCodes" placeholder="e.g. es-ES" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <span class="muted small">Its code, such as es-ES for Spanish or ja-JP for Japanese. The microphone and the voice are set to it for this subject.</span>
+      </label>
+      <datalist id="langCodes">
+        <option value="es-ES">Spanish (Spain)</option><option value="es-MX">Spanish (Mexico)</option>
+        <option value="fr-FR">French</option><option value="de-DE">German</option><option value="it-IT">Italian</option>
+        <option value="pt-BR">Portuguese (Brazil)</option><option value="pt-PT">Portuguese (Portugal)</option>
+        <option value="nl-NL">Dutch</option><option value="sv-SE">Swedish</option><option value="pl-PL">Polish</option>
+        <option value="ru-RU">Russian</option><option value="tr-TR">Turkish</option><option value="ar-SA">Arabic</option>
+        <option value="hi-IN">Hindi</option><option value="ja-JP">Japanese</option><option value="ko-KR">Korean</option>
+        <option value="zh-CN">Chinese (Mandarin, simplified)</option><option value="en-US">English (US)</option>
+        <option value="en-GB">English (UK)</option>
+      </datalist>
       <label>About it (optional) <textarea id="newSubjectDesc" rows="3" placeholder="Course, exam, textbook, exam date…"></textarea></label>
       <div class="row">
         <div class="spacer"></div>
