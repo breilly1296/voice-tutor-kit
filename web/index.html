@@ -221,7 +221,8 @@
         <h3>About this subject</h3>
         <p class="muted small">The tutor reads this: the course, exam, textbook, exam date, anything about how you like to study.</p>
         <textarea id="subjectDesc" rows="3"></textarea>
-        <div class="row"><button id="saveDescBtn">Save</button><span id="descSaved" class="muted small"></span></div>
+        <div class="row"><button id="saveDescBtn">Save</button><span id="descSaved" class="muted small"></span>
+          <div class="spacer"></div><button id="deleteSubjectBtn" class="ghost">Delete subject…</button></div>
       </div>
       <div class="panel">
         <h3>Study materials</h3>
@@ -292,10 +293,29 @@
       <h3 id="keysTitle">API keys</h3>
       <p id="keysIntro" class="muted"></p>
       <div class="key-step">
-        <label><span><b>1. Claude key</b> (needed): the tutor itself</span>
-          <input id="claudeKeyInput" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <p class="muted small">Sign in at <a href="https://platform.claude.com/keys/api-keys" target="_blank" rel="noopener noreferrer">platform.claude.com</a> (or create an account there), press <b>Create key</b>, and paste the key here. The tutor is paid for from that account's credit, so add some first, under <a href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener noreferrer">Billing</a>.</p>
-        <p id="claudeKeyNote" class="key-note small hidden"></p>
+        <label><span><b>1. The tutor's AI</b> (needed): whose model does the tutoring</span>
+          <select id="providerSelect">
+            <option value="claude">Claude (Anthropic): what the tutor was built and tested on</option>
+            <option value="other">Another provider, or a model on this computer</option>
+          </select></label>
+        <div id="claudeFields" class="key-step">
+          <label><span>Claude key</span>
+            <input id="claudeKeyInput" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <p class="muted small">Sign in at <a href="https://platform.claude.com/keys/api-keys" target="_blank" rel="noopener noreferrer">platform.claude.com</a> (or create an account there), press <b>Create key</b>, and paste the key here. The tutor is paid for from that account's credit, so add some first, under <a href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener noreferrer">Billing</a>.</p>
+          <p id="claudeKeyNote" class="key-note small hidden"></p>
+        </div>
+        <div id="otherFields" class="key-step hidden">
+          <label id="otherUrlRow"><span>Its web address (it usually ends in /v1)</span>
+            <input id="otherUrlInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/v1"></label>
+          <label><span id="otherKeyLabel">Key</span>
+            <input id="otherKeyInput" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <label><span>Model</span>
+            <input id="otherModelInput" list="otherModels" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <datalist id="otherModels"></datalist>
+          <p id="otherHelp" class="muted small"></p>
+          <p class="muted small">The tutor was written for Claude, and how well it teaches on another model depends on that model: pick the provider's strongest one. Two things only Claude does: reading a scanned PDF into text, and looking at a PDF page as printed. The cost shown in a session is also left out (the provider's own site has it).</p>
+          <p id="aiKeyNote" class="key-note small hidden"></p>
+        </div>
       </div>
       <div class="key-step">
         <label><span><b>2. Voice key</b> (optional): a more natural voice, from ElevenLabs</span>
@@ -320,6 +340,20 @@
         <div class="spacer"></div>
         <button value="cancel" class="ghost" autofocus>Keep going</button>
         <button value="end" class="danger">End session</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Deleting a subject asks first, and says what goes with it. -->
+  <dialog id="deleteDlg">
+    <form method="dialog" class="dlg">
+      <h3 id="deleteTitle">Delete this subject?</h3>
+      <p class="muted">Its progress, study plan, session history and the materials you added to it all go with it. Your own files elsewhere on the computer aren't touched.</p>
+      <p class="muted small">The app moves the subject to a folder called "deleted" inside its data folder rather than erasing it, so a mistake can be undone by moving it back. Delete that folder to erase it for good.</p>
+      <div class="row">
+        <div class="spacer"></div>
+        <button value="cancel" class="ghost" autofocus>Keep it</button>
+        <button value="delete" class="danger">Delete subject</button>
       </div>
     </form>
   </dialog>

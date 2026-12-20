@@ -48,6 +48,22 @@ def _switch(name: str, default: str = "on") -> bool:
     return _choice(name, default, _ON + _OFF) in _ON
 
 
+# Who answers: Claude, or another provider in its place (tutor/other.py). "openai", "gemini" and "kimi" know
+# their own web address and a model to start with; "other" is any provider or local model server that takes
+# OpenAI-style requests, at TUTOR_OTHER_BASE_URL. All of this is normally set on the page (Settings, API keys).
+PROVIDER = _choice("TUTOR_PROVIDER", "claude", ("claude", "openai", "gemini", "kimi", "other"))
+OTHER_API_KEY = os.environ.get("TUTOR_OTHER_API_KEY", "").strip() or None
+OTHER_BASE_URL = os.environ.get("TUTOR_OTHER_BASE_URL", "").strip().rstrip("/") or None
+OTHER_MODEL = os.environ.get("TUTOR_OTHER_MODEL", "").strip() or None
+# The most one reply may run to on another provider. 0 (the default) leaves it to the provider, whose own
+# limit also covers the model's thinking.
+OTHER_MAX_TOKENS = _whole("TUTOR_OTHER_MAX_TOKENS", 0, 0, 1_000_000)
+if PROVIDER == "other" and not OTHER_BASE_URL:
+    PROBLEMS.append("TUTOR_PROVIDER=other needs TUTOR_OTHER_BASE_URL (the provider's web address, ending in /v1).")
+if PROVIDER == "other" and not OTHER_MODEL:
+    PROBLEMS.append("TUTOR_PROVIDER=other needs TUTOR_OTHER_MODEL (the name of the model to use).")
+
+# Claude's model. (Another provider's is TUTOR_OTHER_MODEL.)
 MODEL = os.environ.get("TUTOR_MODEL", "").strip() or "claude-opus-5-5"
 # The model that reads the pages of a scanned PDF into text, when you ask for that on the Materials tab.
 # A scanned book is hundreds of pages, so this is where a cheaper model saves the most. Empty: the tutor's.

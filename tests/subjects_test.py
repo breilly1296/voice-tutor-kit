@@ -1,0 +1,81 @@
+"""Deleting a subject: it leaves the app, its folder is moved to the data folder's "deleted" folder rather than
+erased, the other subjects are untouched, and it is refused while a session is open in it or a file is still
+being read into it.
+
+No API calls: runs in a temporary data folder.
+
+    .venv\\Scripts\\python tests\\subjects_test.py
+"""
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+FOLDER = Path(tempfile.mkdtemp())
+os.environ.update(TUTOR_DATA_DIR=str(FOLDER / "data"), TUTOR_ENV_FILE=str(FOLDER / "settings.env"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from tutor import server as web  # noqa: E402
+from tutor import session, store  # noqa: E402
+
+headers = {"X-Requested-With": "XMLHttpRequest"}
+with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c:
+    bio = c.post("/api/subjects", json={"name": "Biology", "description": "Cells"}).json()
+    chem = c.post("/api/subjects", json={"name": "Chemistry"}).json()
+    r = c.post(f"/api/subjects/{bio['id']}/materials",
+               files={"files": ("notes.txt", b"The mitochondrion is the powerhouse of the cell.", "text/plain")})
+    assert r.status_code == 200, r.text
+    for _ in range(100):  # reading a file in happens in the background
+        if c.get(f"/api/subjects/{bio['id']}").json()["materials"]:
+            break
+        import time
+        time.sleep(0.05)
+    assert [m["name"] for m in c.get(f"/api/subjects/{bio['id']}").json()["materials"]] == ["notes.txt"]
+    assert session.subject_index(bio["id"]).search("mitochondrion"), "the material is searchable"
+    assert bio["id"] in session._indexes
+
+    # 1. Not from somewhere other than the app's own page, and not a subject that isn't there.
+    assert TestClient(web.app, base_url="http://127.0.0.1:8765").delete(f"/api/subjects/{bio['id']}").status_code == 403
+    assert c.delete("/api/subjects/no-such-subject").status_code == 404
+    assert c.delete("/api/subjects/..").status_code in (404, 405)
+
+    # 2. Not while a session is open in it, or a file is still being read into it.
+    web.sessions["s1"] = SimpleNamespace(id="s1", subject_id=bio["id"], ended=False)
+    r = c.delete(f"/api/subjects/{bio['id']}")
+    assert r.status_code == 409 and "End it first" in r.json()["detail"], r.text
+    web.sessions["s1"].ended = True  # a session that has ended doesn't hold it
+    web.jobs["j1"] = {"id": "j1", "subject_id": bio["id"], "name": "book.pdf", "status": "reading"}
+    r = c.delete(f"/api/subjects/{bio['id']}")
+    assert r.status_code == 409 and "still being read" in r.json()["detail"], r.text
+    web.jobs["j1"]["status"] = "scanned"  # one that is only waiting to be asked about doesn't
+    assert [s["id"] for s in c.get("/api/subjects").json()] == [bio["id"], chem["id"]], "nothing was deleted so far"
+
+    # 3. Deleted: gone from the app, kept in the "deleted" folder with everything in it.
+    r = c.delete(f"/api/subjects/{bio['id']}")
+    assert r.status_code == 200, r.text
+    kept = Path(r.json()["kept_in"])
+    assert r.json()["deleted"] == "Biology" and kept.parent == store.deleted_root() and kept.name.startswith("biology-")
+    assert [s["id"] for s in c.get("/api/subjects").json()] == [chem["id"]]
+    assert c.get(f"/api/subjects/{bio['id']}").status_code == 404
+    assert c.delete(f"/api/subjects/{bio['id']}").status_code == 404
+    assert not (store.subjects_root() / bio["id"]).exists()
+    assert (kept / "subject.json").exists() and any((kept / "materials").iterdir()), "its files were moved, not erased"
+    assert "j1" not in web.jobs and bio["id"] not in session._indexes
+    web.sessions.pop("s1", None)
+
+    # 4. The other subject is as it was, and the name can be used again for a new, empty subject.
+    assert c.get(f"/api/subjects/{chem['id']}").json()["subject"]["name"] == "Chemistry"
+    again = c.post("/api/subjects", json={"name": "Biology"}).json()
+    assert again["id"] == bio["id"]
+    d = c.get(f"/api/subjects/{again['id']}").json()
+    assert d["materials"] == [] and d["subject"]["description"] == "", d
+    assert not session.subject_index(again["id"]).search("mitochondrion"), "the old subject's materials aren't found in it"
+    # ...and deleting that one too keeps both copies, side by side.
+    kept_2 = Path(c.delete(f"/api/subjects/{again['id']}").json()["kept_in"])
+    assert kept_2 != kept and kept.exists() and kept_2.exists()
+
+print("subjects_test: all checks passed")

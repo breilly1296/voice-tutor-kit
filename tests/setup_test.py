@@ -93,7 +93,8 @@ def saved() -> dict[str, str]:
 headers = {"X-Requested-With": "XMLHttpRequest"}
 with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c:
     # 1. A computer with no keys: the page is told so, and that they can be put in here.
-    assert c.get("/api/setup").json() == {"editable": True, "claude_key": False, "voice_key": False}
+    st = c.get("/api/setup").json()
+    assert (st["editable"], st["claude_key"], st["voice_key"], st["provider"]) == (True, False, False, "claude"), st
     check = c.get("/api/check").json()
     assert not check["ok"] and check["setup"] and check["keys"] in ("missing", "rejected"), check
     assert "Settings (API keys)" in check["error"], check
@@ -131,7 +132,8 @@ with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c
 
     # 5. The voice key: tried, saved, and the voices are there without a restart.
     r = c.post("/api/setup", json={"elevenlabs_key": VOICE_GOOD}).json()
-    assert r == {"voice": {"ok": True}, "editable": True, "claude_key": True, "voice_key": True}, r
+    assert r["voice"] == {"ok": True} and "claude" not in r and "ai" not in r, r
+    assert (r["editable"], r["claude_key"], r["voice_key"], r["provider"]) == (True, True, True, "claude"), r
     assert saved() == {"TUTOR_DAY_START_HOUR": "5", "ANTHROPIC_API_KEY": GOOD, "ELEVENLABS_API_KEY": VOICE_GOOD}
     st = c.get("/api/voice/status").json()
     assert st["available"] and [v["name"] for v in st["voices"]] == ["Alice"], st

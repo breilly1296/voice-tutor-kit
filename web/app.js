@@ -12,6 +12,7 @@ const state = {
   subjectId: localStorage.getItem("tutor.subject") || null,
   detail: null,
   sessionId: null,
+  ai: "Claude",           // who answers: Claude, or the provider set in its place (Settings, API keys)
   ended: false,
   paused: false,          // the learner pressed Pause: the clock is stopped, the mic is closed, the tutor is quiet
   endShownAt: 0,          // when End session took Start's place: a tap just after that was meant for Start
@@ -1550,10 +1551,10 @@ function showUsage(u) {
   const kept = !u.cache_write ? "" : hour >= u.cache_write ? " (kept an hour)" : hour ? ` (${n(hour)} of them kept an hour)` : " (kept five minutes)";
   $("#usage").title = [
     "This session so far, in tokens.",
-    `Sent to Claude: ${n(u.cache_read)} read back from its cache, ${n(u.cache_write)} newly cached${kept}, ${n(u.input)} not cached.`,
-    `Written by Claude: ${n(u.output)}.`,
+    `Sent to ${state.ai}: ${n(u.cache_read)} read back from its cache, ${n(u.cache_write)} newly cached${kept}, ${n(u.input)} not cached.`,
+    `Written by ${state.ai}: ${n(u.output)}.`,
     dollars ? `About ${dollars} at list prices. The Claude Console shows what was actually billed.` : "",
-    u.unpriced ? `${n(u.unpriced)} tokens ran on a model this app has no price for and aren't in that figure.` : "",
+    u.unpriced ? `${n(u.unpriced)} tokens ran on a model this app has no price for and aren't in ${dollars ? "that" : "a dollar"} figure.` : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -1919,6 +1920,11 @@ function jobRow(j) {
         : el("button", { class: "ghost small", title: "Stop after the pages now being read. What has been read is kept.",
             onclick: () => call("", "DELETE") }, "Stop")));
   }
+  if (j.status === "scanned" && !j.can_read) {
+    return el("div", { class: "job ask" },
+      el("span", {}, `${j.name} is a scan: ${j.pages} page${j.pages === 1 ? "" : "s"} of pictures, with no text to search. Only Claude can read a scan into text, and the tutor is set to run on ${state.ai} (Settings, API keys).`),
+      el("span", { class: "acts" }, dismiss));
+  }
   if (j.status === "scanned") {
     const said = j.read
       ? `${j.name}: ${j.read} of ${j.pages} scanned pages have been read. Reading the other ${left} costs ${cost || "more Claude credits"}.`
@@ -2054,7 +2060,7 @@ async function draftCourse() {
   }
   delete btn.dataset.sure;
   btn.disabled = true;
-  note.textContent = "Claude is drafting the map… this can take a minute.";
+  note.textContent = `${state.ai} is drafting the map… this can take a minute.`;
   const subject = state.subjectId;
   try {
     const r = await api(`/api/subjects/${subject}/course/draft`, { method: "POST", json: { source, material_id: material || null } });
@@ -2142,37 +2148,99 @@ function keyNote(which, text = "", kind = "error") {
   n.className = `key-note small ${text ? kind : "hidden"}`;
 }
 
-// why: "missing" (no Claude key yet: Welcome), "rejected" (the one saved isn't accepted), or nothing (Settings).
+// Who answers, wherever the page names them (Claude, or the provider set in its place).
+function showAi(name) {
+  state.ai = name || "Claude";
+  $("#courseDraftBox summary").textContent = `Draft one with ${state.ai}`;
+  $("#courseDraftBtn").textContent = `Draft with ${state.ai}`;
+}
+
+let setup = null; // what /api/setup last said: which provider, and whether there are keys (never the keys)
+
+// The boxes for the provider picked: Claude's key, or another provider's key, model and (if it isn't one the
+// app knows by name) web address.
+function showProvider() {
+  const id = $("#providerSelect").value;
+  const preset = (setup?.providers || []).find((p) => p.id === id);
+  const current = setup?.provider === id; // the one in use: show what is saved for it
+  $("#claudeFields").classList.toggle("hidden", id !== "claude");
+  $("#otherFields").classList.toggle("hidden", id === "claude");
+  if (id === "claude") return;
+  $("#otherUrlRow").classList.toggle("hidden", !!preset);
+  $("#otherUrlInput").value = current ? setup.other_url : "";
+  $("#otherKeyInput").value = "";
+  $("#otherKeyLabel").textContent = preset ? `${preset.name} key` : "Key (leave empty for a model on this computer)";
+  $("#otherKeyInput").placeholder = current && setup.other_key ? "A key is saved. Paste another to replace it." : "Paste the key";
+  $("#otherModelInput").value = current ? setup.other_model : (preset?.model || "");
+  $("#otherModelInput").placeholder = preset ? "" : "The model's name, as the provider writes it";
+  $("#otherModels").innerHTML = "";
+  const help = $("#otherHelp");
+  help.innerHTML = "";
+  if (preset) {
+    help.append("Create a key at ", el("a", { href: preset.keys_url, target: "_blank", rel: "noopener noreferrer" },
+      preset.keys_url.replace(/^https:\/\//, "")), `, and paste it here. The tutor is paid for from your ${preset.name} account. `
+      + `The model is filled in with the one ${preset.name} starts people on; any other of theirs can be typed in its place.`);
+  } else {
+    help.append("Any provider or model server that takes OpenAI-style requests. For a model running on this computer "
+      + "(Ollama, LM Studio), the address looks like http://localhost:11434/v1. The model must be one that can call tools.");
+  }
+  keyNote("ai");
+}
+
+// why: "missing" (no key yet: Welcome), "rejected" (the one saved isn't accepted), or nothing (Settings).
 async function openKeys(why = "", said = "") {
   const st = await api("/api/setup").catch(() => null);
   if (!st?.editable) return;
+  setup = st;
   $("#keysTitle").textContent = why === "missing" ? "Welcome to Voice Tutor" : "API keys";
   $("#keysIntro").textContent = (why === "missing"
-    ? "One last step: the app needs a key for Claude, which is the tutor, and can use one for its voice. "
-    : "The keys that connect the app to Claude and to its voice. ")
+    ? "One last step: the app needs a key for the AI that does the tutoring, and can use one for its voice. "
+    : "The keys that connect the app to the tutor's AI and to its voice. ")
     + "They are saved on this computer, in the app's folder, and sent only to the service each belongs to.";
+  const sel = $("#providerSelect");
+  if (sel.options.length === 2) { // the providers the app knows by name, between Claude and "another"
+    for (const p of st.providers || []) sel.insertBefore(el("option", { value: p.id }, p.label), sel.options[sel.options.length - 1]);
+  }
+  sel.value = st.provider || "claude";
+  showProvider();
   $("#claudeKeyInput").value = $("#voiceKeyInput").value = "";
   $("#claudeKeyInput").placeholder = st.claude_key ? "A key is saved. Paste another to replace it." : "Paste your Claude key (sk-ant-…)";
   $("#voiceKeyInput").placeholder = st.voice_key ? "A key is saved. Paste another to replace it." : "Paste your ElevenLabs key, or leave empty for a free voice";
-  keyNote("claude", why === "rejected" ? said : "");
+  const ai = st.provider === "claude" ? "claude" : "ai";
+  keyNote("claude");
+  keyNote("ai");
+  keyNote(ai, why === "rejected" ? said : "");
   keyNote("voice");
-  $("#keysLaterBtn").textContent = st.claude_key && why !== "rejected" ? "Close" : "Not now";
+  const has = st.provider === "claude" ? st.claude_key : true;
+  $("#keysLaterBtn").textContent = has && !why ? "Close" : "Not now";
   if ($("#settingsDlg").open) $("#settingsDlg").close();
   if (!$("#keysDlg").open) $("#keysDlg").showModal();
-  $("#claudeKeyInput").focus();
+  (st.provider === "claude" ? $("#claudeKeyInput") : $("#otherKeyInput")).focus();
 }
 
 async function saveKeys(e) {
   e.preventDefault();
-  const json = { anthropic_key: $("#claudeKeyInput").value.trim(), elevenlabs_key: $("#voiceKeyInput").value.trim() };
-  if (!json.anthropic_key && !json.elevenlabs_key) { keyNote("claude", "Paste a key first."); return; }
+  const provider = $("#providerSelect").value;
+  const json = { provider, elevenlabs_key: $("#voiceKeyInput").value.trim() };
+  const ai = provider === "claude" ? "claude" : "ai";
+  if (provider === "claude") {
+    json.anthropic_key = $("#claudeKeyInput").value.trim();
+    const changing = setup?.provider !== "claude";
+    if (!json.anthropic_key && !json.elevenlabs_key && !(changing && setup?.claude_key)) { keyNote("claude", "Paste a key first."); return; }
+  } else {
+    Object.assign(json, { other_key: $("#otherKeyInput").value.trim(), other_url: $("#otherUrlInput").value.trim(),
+      other_model: $("#otherModelInput").value.trim() });
+    if (!json.other_model) { keyNote("ai", "Type the name of the model to use."); return; }
+  }
   const btn = $("#keysSaveBtn");
   btn.disabled = true;
   btn.textContent = "Checking…";
   keyNote("claude");
+  keyNote("ai");
   keyNote("voice");
   try {
     const r = await api("/api/setup", { method: "POST", json });
+    setup = r;
     let open = false; // stay open while there is something to read or put right
     for (const [which, name] of [["claude", "Claude"], ["voice", "ElevenLabs"]]) {
       const res = r[which];
@@ -2184,7 +2252,19 @@ async function saveKeys(e) {
       } else keyNote(which, res.error);
       if (!res.ok || res.warning) open = true;
     }
-    if (r.claude?.ok) banner(""); // "there is no Claude key yet" no longer holds
+    if (r.ai) {
+      // Another provider: the models its account has, to pick from when the one typed isn't among them.
+      $("#otherModels").innerHTML = "";
+      for (const m of r.ai.models || []) $("#otherModels").append(el("option", { value: m }));
+      if (r.ai.ok) {
+        $("#otherKeyInput").value = "";
+        $("#otherKeyInput").placeholder = r.other_key ? "A key is saved. Paste another to replace it." : "Paste the key";
+        keyNote("ai", r.ai.warning || `${r.provider_name} answered: the tutor now runs on ${r.other_model}.`, r.ai.warning ? "error" : "ok");
+      } else keyNote("ai", r.ai.error);
+      if (!r.ai.ok || r.ai.warning) open = true;
+    }
+    showAi(r.provider_name);
+    if (r[ai]?.ok) { banner(""); refreshDetail().catch(() => {}); } // what was said about the key no longer holds
     if (r.voice?.ok) {
       tts.failedUntil = 0;
       tts.warned = "";
@@ -2194,10 +2274,11 @@ async function saveKeys(e) {
       banner(""); // anything said about the voice no longer holds
     }
     if (r.claude?.ok || r.voice?.ok) await loadVoices();
-    $("#keysLaterBtn").textContent = r.claude_key ? "Close" : "Not now";
-    if (!open && r.claude_key) $("#keysDlg").close();
+    const has = r.provider === "claude" ? r.claude_key : true;
+    $("#keysLaterBtn").textContent = has ? "Close" : "Not now";
+    if (!open && has) $("#keysDlg").close();
   } catch (err) {
-    keyNote("claude", err.message);
+    keyNote(ai, err.message);
   } finally {
     btn.disabled = false;
     btn.textContent = "Check and save";
@@ -2830,6 +2911,7 @@ function wire() {
   document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", readSettings));
   $("#keysBtn").addEventListener("click", () => openKeys());
   $("#keysForm").addEventListener("submit", saveKeys);
+  $("#providerSelect").addEventListener("change", showProvider);
   $("#keysLaterBtn").addEventListener("click", () => $("#keysDlg").close());
   $("#testVoiceBtn").addEventListener("click", () => speakWhole("Let's look at this together. What do you think the first step is?"));
 
@@ -2843,6 +2925,33 @@ function wire() {
       localStorage.setItem("tutor.subject", s.id);
       await loadSubjects();
       showView("materials");
+    } catch (err) { banner(err.message); }
+  });
+
+  // Delete the subject on show, after asking. Not with a session open in it: that is ended first.
+  $("#deleteSubjectBtn").addEventListener("click", () => {
+    const s = state.subjects.find((x) => x.id === state.subjectId);
+    if (!s) return;
+    if (state.sessionId && !state.ended) { banner(`End the session first, then delete ${s.name}.`, "info"); return; }
+    $("#deleteTitle").textContent = `Delete ${s.name}?`;
+    $("#deleteDlg").returnValue = "";
+    $("#deleteDlg").showModal();
+  });
+  $("#deleteDlg").addEventListener("close", async () => {
+    if ($("#deleteDlg").returnValue !== "delete" || !state.subjectId) return;
+    try {
+      const r = await api(`/api/subjects/${state.subjectId}`, { method: "DELETE" });
+      state.subjectId = null;
+      localStorage.removeItem("tutor.subject");
+      state.planAll = null;
+      state.course = null;
+      Object.assign(state.cal, { data: null, month: null, day: null });
+      $("#courseSource").value = "";
+      await loadSubjects(); // shows the first of the subjects left, if there is one
+      if (state.subjectId) localStorage.setItem("tutor.subject", state.subjectId);
+      await loadPlan();
+      await loadCourse();
+      banner(`${r.deleted} was deleted. To undo that, or to erase it for good, see the folder ${r.kept_in}`, "info");
     } catch (err) { banner(err.message); }
   });
 
@@ -2915,7 +3024,8 @@ async function init() {
   }
   const check = await api("/api/check").catch((err) => ({ ok: false, error: err.message }));
   state.keysEditable = !!check.setup;
-  if (!check.ok) banner(`Claude API: ${check.error}`);
+  showAi(check.provider_name);
+  if (!check.ok) banner(`${state.ai} API: ${check.error}`);
   // No working Claude key, on your own computer: ask for one here rather than send anyone to the .env file.
   if (!check.ok && check.keys && check.setup) openKeys(check.keys, check.error);
 }

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import threading
 import time
 import uuid
@@ -18,7 +19,7 @@ from typing import AsyncIterator
 
 import anthropic
 
-from . import attachments, config, cost, plan, store
+from . import attachments, config, cost, other, plan, store
 from .log import log
 from .materials import FileIndex, MaterialIndex
 from .prompts import (DISCUSSION_END_NOTE, DISCUSSION_START_NOTE, OVERLAP_NOTE, SESSION_END_NOTE, SESSION_START_NOTE,
@@ -63,6 +64,11 @@ _index_locks: dict[str, threading.Lock] = {}
 _index_locks_guard = threading.Lock()
 
 
+def forget_index(subject_id: str) -> None:
+    """Drop a subject's search index (the subject was deleted: a new one may take its name)."""
+    _indexes.pop(subject_id, None)
+
+
 def subject_index(subject_id: str) -> MaterialIndex:
     """The subject's search index. Indexing a material reads every page of it (a second or more for a big
     book), so each one is indexed once per change to it, by one thread at a time: a search that arrives while
@@ -103,6 +109,10 @@ def _warm_index(subject_id: str) -> None:
         except Exception as e:  # noqa: BLE001 - the first search builds it then, and says what is wrong
             log.warning(f"Building the search index for {subject_id} in advance failed ({type(e).__name__}).")
     threading.Thread(target=build, name=f"index-{subject_id}", daemon=True).start()
+
+
+# The system prompt's words about view_page (two wordings: a course's and a book club's).
+_VIEW_PAGE_WORDS = re.compile(r" view_page shows [^\n]*?(?:what its text does|only when the text isn't enough)\.")
 
 
 def _plain(content):
@@ -181,7 +191,7 @@ class TutorSession:
             minutes_elapsed=self.minutes,
         )
         store.append_transcript(subject_id, self.id, {"event": "start", "focus": focus, "task": task_id,
-                                                      "model": config.MODEL})
+                                                      "model": other.model() if other.active() else config.MODEL})
         self.save()
         if materials:
             _warm_index(subject_id)
@@ -398,7 +408,8 @@ class TutorSession:
         conversation must never change afterwards. If the upload fails, the file travels inside each request,
         as it always could. Never raises.
         """
-        if not config.FILES_API or self.ended or meta.get("kind") not in attachments.REMOTE_KINDS:
+        if (not config.FILES_API or other.active() or self.ended
+                or meta.get("kind") not in attachments.REMOTE_KINDS):
             return
         try:
             path = attachments.files_dir(self.subject_id, self.id) / meta["file"]
@@ -632,7 +643,8 @@ class TutorSession:
                 # Reading the attached files back in is disk (or network) work: keep it off the event loop.
                 messages = await asyncio.to_thread(attachments.expand, self.subject_id, self.id, self.messages)
                 stats["requests"] += 1
-                async with client().beta.messages.stream(messages=messages, **params) as stream:
+                request = self._open(messages, params)
+                async with request as stream:
                     async for event in stream:
                         if event.type == "content_block_delta" and event.delta.type == "text_delta":
                             text = event.delta.text
@@ -657,6 +669,16 @@ class TutorSession:
                 json_retries += 1
                 if json_retries > 2 or streamed_text:
                     raise
+                continue
+            except other.OtherError as e:
+                # A picture the learner attached stays in the conversation, so a model that can't take pictures
+                # would refuse every turn from then on. Leave them out for the rest of this session instead.
+                if (streamed_text or e.kind != "request" or self.no_images
+                        or not other.has_images(request.body["messages"])):
+                    raise
+                log.warning(f"Session {self.id}: {other.name()} refused a request with pictures in it "
+                            f"({e.message[:200]}); continuing without them.")
+                self.no_images = True
                 continue
             except anthropic.APIStatusError as e:
                 said = str(getattr(e, "message", "") or "")
@@ -690,7 +712,11 @@ class TutorSession:
                 return
 
             content = _after_fallback(response.content)
-            self.messages.append({"role": "assistant", "content": content})
+            reply = {"role": "assistant", "content": content}
+            if getattr(response, "raw", None):
+                # Another provider's reply as it came, for what it wants handed back (see other.py).
+                reply["other"] = response.raw
+            self.messages.append(reply)
 
             if response.stop_reason == "pause_turn":
                 continue
@@ -732,6 +758,19 @@ class TutorSession:
         self.messages.append({"role": "assistant", "content": note})
         spoken.append(note)
         yield {"type": "text", "text": note}
+
+    no_images = False  # set once another provider's model has turned down a picture (see _run_tool_loop)
+
+    def _open(self, messages: list[dict], params: dict):
+        """The request for the next reply: to Claude, or to the provider standing in for it."""
+        if other.active():
+            # Without the one tool that needs a PDF page sent as the page itself, or the words about it.
+            system = [{**b, "text": _VIEW_PAGE_WORDS.sub("", b.get("text", ""))} for b in self.system]
+            tools = [t for t in self.tool_defs if t["name"] != "view_page"]
+            return other.stream(system, tools, messages, images=not self.no_images)
+        # (What another provider wanted kept beside its replies is nothing to Claude.)
+        messages = [{k: v for k, v in m.items() if k != "other"} if "other" in m else m for m in messages]
+        return client().beta.messages.stream(messages=messages, **params)
 
     def _add_usage(self, response) -> None:
         # Every model run behind the response counts: a compaction pass and a model that declined part-way

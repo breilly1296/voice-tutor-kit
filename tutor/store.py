@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -175,6 +176,26 @@ def update_subject(subject_id: str, name: str | None = None, description: str | 
             meta["description"] = description.strip()
         _write(subject_dir(subject_id) / "subject.json", meta)
         return meta
+
+
+def deleted_root() -> Path:
+    return DATA_DIR / "deleted"
+
+
+def delete_subject(subject_id: str) -> Path:
+    """Take a subject out of the app: its folder (tracker, plan, materials read in, session history) is moved
+    to the data folder's "deleted" folder, under its name and the time, and the app no longer lists it. Moved
+    rather than erased, so that a subject deleted by mistake can be put back by moving the folder back; erasing
+    it for good is deleting that folder. Returns where it went."""
+    with _lock:
+        d = subject_dir(subject_id)
+        deleted_root().mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest, n = deleted_root() / f"{subject_id}-{stamp}", 2
+        while dest.exists():
+            dest, n = deleted_root() / f"{subject_id}-{stamp}-{n}", n + 1
+        shutil.move(str(d), str(dest))
+        return dest
 
 
 # ---------------------------------------------------------------------------

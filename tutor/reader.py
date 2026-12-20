@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from . import config, cost, ingest
+from . import config, cost, ingest, other
 from .materials import pdf_pages
 from .session import client
 
@@ -33,6 +33,10 @@ class ReaderError(ValueError):
     """Claude couldn't do what was asked; the message says why, in words for the learner."""
 
 
+ONLY_CLAUDE = ("Only Claude can read a scanned PDF into text, and the tutor is set to run on another provider. "
+               "Change over to Claude under Settings (API keys) to read it, or add a copy of the file that has text.")
+
+
 async def _ask(**params):
     if config.FALLBACKS:
         # If a safety classifier declines the request, the API re-runs it on a fallback model.
@@ -48,7 +52,7 @@ def _said(response) -> str:
 def _refused(response, doing: str) -> None:
     if response.stop_reason == "refusal":
         why = getattr(getattr(response, "stop_details", None), "explanation", None)
-        raise ReaderError(f"Claude declined to {doing}" + (f": {why}" if why else "."))
+        raise ReaderError(f"{other.name()} declined to {doing}" + (f": {why}" if why else "."))
 
 
 # ---------------------------------------------------------------------------
@@ -173,13 +177,15 @@ async def read_scan(subject_id: str, path: Path, name: str, count: int, stored_a
                     after_save: Callable[[], None] | None = None) -> dict | None:
     """Have Claude read a scanned PDF of `count` pages and save the reading as a material of the subject:
     what ingest_file does for a file that has text of its own. Returns what ingest_file returns, or None if
-    it was stopped before the last page.
+    it was stopped before the last page. (Claude only: the request carries the PDF's pages themselves.)
 
     Every page is written down beside the subject's uploads as it comes back, so whatever ends this early
     (an error, a restart, the learner), the next call for the same file carries on from there and pays only
     for what is left. progress(pages read so far) is called as they come in. after_save runs once the
     material is saved; only when it has succeeded are the kept pages let go.
     """
+    if other.active():
+        raise ReaderError(ONLY_CLAUDE)
     digest = await asyncio.to_thread(ingest.file_digest, path)
     done, before = await asyncio.to_thread(ingest.load_partial, subject_id, digest)
     done = {n: text for n, text in done.items() if 1 <= n <= count}
@@ -348,13 +354,22 @@ async def draft_course(source: str) -> tuple[dict, str, dict]:
     if len(source) > MAX_SOURCE_CHARS:
         raise ReaderError(f"That is too much to draft from (about {len(source):,} characters; the limit is "
                           f"{MAX_SOURCE_CHARS:,}). Paste just the contents page or the list of lessons.")
-    response = await _ask(
-        model=config.MODEL,
-        max_tokens=min(config.MAX_TOKENS, MAX_REPLY_TOKENS),
-        system=DRAFT_SYSTEM,
-        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": COURSE_SCHEMA}},
-        messages=[{"role": "user", "content": f"<source>\n{source}\n</source>\n\nWrite the course map for this course."}],
-    )
+    question = f"<source>\n{source}\n</source>\n\nWrite the course map for this course."
+    if other.active():
+        # Another provider: asked in words for what Claude is held to by the request itself.
+        said, response = await other.ask(
+            DRAFT_SYSTEM + "\n\nAnswer with one JSON object and nothing else (no explanation, no code fence), in "
+            "this JSON Schema:\n" + json.dumps(COURSE_SCHEMA), question)
+        found = re.search(r"\{.*\}", said, re.S)  # a fence or a line of introduction around it is no harm
+        response.content = [other.Block(type="text", text=found.group(0) if found else said)]
+    else:
+        response = await _ask(
+            model=config.MODEL,
+            max_tokens=min(config.MAX_TOKENS, MAX_REPLY_TOKENS),
+            system=DRAFT_SYSTEM,
+            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": COURSE_SCHEMA}},
+            messages=[{"role": "user", "content": question}],
+        )
     totals = cost.blank()
     cost.add(totals, response)
     _refused(response, "draft the course map")
@@ -366,6 +381,6 @@ async def draft_course(source: str) -> tuple[dict, str, dict]:
         if not isinstance(draft, dict):
             raise ValueError("not an object")
     except ValueError:
-        raise ReaderError("Claude's draft didn't come back as a course map. Try again.") from None
+        raise ReaderError("The draft didn't come back as a course map. Try again.") from None
     course = tidy_course(draft)
     return course, gaps(course), totals

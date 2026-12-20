@@ -23,10 +23,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import attachments, config, ingest, plan, reader, store, today, voice
+from . import attachments, config, ingest, other, plan, reader, store, today, voice
 from .ingest import ScannedPdf, ingest_file, read_tracker
 from .log import log, setup as setup_logging
-from .session import TutorSession, client, close_client
+from .session import TutorSession, client, close_client, forget_index
 
 sessions: dict[str, TutorSession] = {}
 session_locks: dict[str, asyncio.Lock] = {}
@@ -166,7 +166,20 @@ async def touch_icon():
 async def check():
     """Confirm the API credentials work (a free models lookup). "keys" tells the page why not, when it is the
     key: "missing" or "rejected"; "setup" says whether a key can be put in on the page."""
-    info = {"model": config.MODEL, "effort": config.EFFORT, "speed": config.SPEED, "setup": _keys_editable()}
+    info = {"model": config.MODEL, "effort": config.EFFORT, "speed": config.SPEED, "setup": _keys_editable(),
+            "provider": config.PROVIDER, "provider_name": other.name()}
+    if other.active():
+        # Another provider in Claude's place: its list of models is the free lookup.
+        info.update(model=other.model(), effort=None, speed=None)
+        if not config.OTHER_API_KEY and not other.is_local(other.base_url()):
+            return {"ok": False, "keys": "missing", "error": _key_help(rejected=False), **info}
+        try:
+            await other.list_models(other.base_url(), config.OTHER_API_KEY)
+            return {"ok": True, **info}
+        except other.OtherError as e:
+            if e.kind == "key":
+                return {"ok": False, "keys": "rejected", "error": _key_help(rejected=True), **info}
+            return {"ok": False, "error": _other_problem(e), **info}
     try:
         await client().models.retrieve(config.MODEL)
         return {"ok": True, **info}
@@ -199,9 +212,12 @@ def _keys_editable() -> bool:
 
 def _key_help(rejected: bool) -> str:
     """What to do about a Claude key that is missing or wasn't accepted."""
-    what = "Claude didn't accept the API key." if rejected else "There is no Claude API key yet."
+    who = other.name()
+    what = f"{who} didn't accept the API key." if rejected else f"There is no {who} API key yet."
     if _keys_editable():
         return f"{what} Put one in under Settings (API keys)."
+    if other.active():
+        return f"{what} Set TUTOR_OTHER_API_KEY where the app is hosted or in its .env file, then start it again."
     return (f"{what} Set ANTHROPIC_API_KEY where the app is hosted (on Cloud Run, the anthropic-api-key secret) "
             "or in its .env file, then start it again.")
 
@@ -215,14 +231,47 @@ NO_CREDIT = (f"Your Claude account has no credit left, so Claude didn't answer. 
              f"(Billing: {CONSOLE_BILLING_URL}), then try again.")
 
 
+def _other_problem(e: "other.OtherError") -> str:
+    """Why a request to the provider standing in for Claude didn't work, in words for the learner."""
+    who = other.name()
+    if e.kind == "key":
+        return _key_help(rejected=True)
+    if e.kind == "connection":
+        return f"Couldn't reach {who}. Check the connection."
+    log.error(f"{who} API error {e.status_code}: {e.message}")
+    if e.kind == "credit":
+        billing = other.PRESETS.get(config.PROVIDER, {}).get("billing_url")
+        return (f"{who} says this account has no credit or quota left, so it didn't answer. Add some"
+                + (f" ({billing})" if billing else " in your account there") + ", then try again.")
+    if e.kind == "busy":
+        return f"{who} is busy or had a hiccup. Try again in a moment."
+    low = e.message.lower()
+    if "context" in low and any(w in low for w in ("length", "window", "maximum", "too long", "exceed")):
+        return (f"This session has grown longer than {other.model()} can take in. End it and start a new one: the "
+                "tutor picks up from its notes.")
+    return f"{who} couldn't take the request (error {e.status_code}). The details are in the server log."
+
+
 class SetupKeys(BaseModel):
     anthropic_key: str = Field(default="", max_length=500)
     elevenlabs_key: str = Field(default="", max_length=500)
+    # Who answers: "claude", or one of other.PRESETS, or "other" (then with its web address). Empty: as it is.
+    provider: str = Field(default="", max_length=20)
+    other_key: str = Field(default="", max_length=500)
+    other_url: str = Field(default="", max_length=300)
+    other_model: str = Field(default="", max_length=200)
 
 
 def _setup_state() -> dict:
+    """What the page may know: which provider, and whether there are keys. Never the keys."""
     return {"editable": _keys_editable(), "claude_key": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            "voice_key": voice.enabled()}
+            "voice_key": voice.enabled(),
+            "provider": config.PROVIDER, "provider_name": other.name(),
+            "other_key": bool(config.OTHER_API_KEY) if other.active() else False,
+            "other_url": other.base_url() if config.PROVIDER == "other" else "",
+            "other_model": other.model() if other.active() else "",
+            "providers": [{"id": k, "label": p["label"], "name": p["name"], "model": p["model"],
+                           "keys_url": p["keys_url"]} for k, p in other.PRESETS.items()]}
 
 
 def _key_shaped(key: str) -> bool:
@@ -286,6 +335,39 @@ def _save_key(name: str, key: str) -> str:
     return ""
 
 
+def _save_settings(values: dict[str, str]) -> str:
+    """Write these lines to the settings file. Empty, or why the first that failed couldn't be."""
+    return next((p for p in (_save_key(k, v) for k, v in values.items()) if p), "")
+
+
+async def _use_other(body: SetupKeys) -> dict:
+    """Try another provider with what was typed in, and change over to it if it answers."""
+    provider = body.provider
+    preset = other.PRESETS.get(provider)
+    url = preset["base_url"] if preset else body.other_url.strip().rstrip("/")
+    model_id = body.other_model.strip() or (preset["model"] if preset else "")
+    same = provider == config.PROVIDER and url == other.base_url()
+    key = body.other_key.strip() or (config.OTHER_API_KEY if same else "") or ""
+    if not preset:
+        problem = other.url_problem(url)
+        if problem:
+            return {"ok": False, "error": problem}
+    if not re.fullmatch(r"[A-Za-z0-9._:/@+-]{1,200}", model_id):
+        return {"ok": False, "error": "Type the name of the model to use, exactly as the provider writes it."}
+    if key and not _key_shaped(key):
+        return {"ok": False, "error": NOT_A_KEY}
+    if not key and not other.is_local(url):
+        return {"ok": False, "error": "Paste the key first."}
+    problem, models = await other.try_key(provider, url, key, model_id)
+    if problem:
+        return {"ok": False, "error": problem, **({"models": models[:300]} if models else {})}
+    await other.use(provider, "" if preset else url, key, model_id)
+    unsaved = _save_settings({"TUTOR_PROVIDER": provider, "TUTOR_OTHER_BASE_URL": "" if preset else url,
+                              "TUTOR_OTHER_API_KEY": key, "TUTOR_OTHER_MODEL": model_id})
+    log.info(f"The tutor now runs on {other.name()} ({model_id}), as set on the page.")
+    return {"ok": True, **({"warning": unsaved} if unsaved else {}), **({"models": models[:300]} if models else {})}
+
+
 @app.get("/api/setup")
 def setup_state():
     return _setup_state()
@@ -298,9 +380,17 @@ async def save_keys(body: SetupKeys):
     if not _keys_editable():
         raise HTTPException(403, "This app's keys are set where it is hosted, not from the page.")
     claude_key, voice_key = body.anthropic_key.strip(), body.elevenlabs_key.strip()
-    if not claude_key and not voice_key:
+    provider = body.provider.strip().lower()
+    if provider and provider not in other.PROVIDERS:
+        raise HTTPException(400, "That isn't one of the providers this app knows.")
+    body.provider = provider
+    changing = bool(provider) and (provider != "claude" or config.PROVIDER != "claude")
+    if not claude_key and not voice_key and not changing:
         raise HTTPException(400, "Paste a key first.")
     result: dict = {}
+    if provider and provider != "claude":
+        result["ai"] = await _use_other(body)
+        claude_key = ""  # a Claude key left in its box isn't what was asked for
     if claude_key:
         problem = await _try_claude_key(claude_key)
         if problem:
@@ -310,6 +400,15 @@ async def save_keys(body: SetupKeys):
             await close_client()  # the next request to Claude is made with the new key
             unsaved = _save_key("ANTHROPIC_API_KEY", claude_key)
             log.info("A Claude API key was put in on the page.")
+            result["claude"] = {"ok": True, **({"warning": unsaved} if unsaved else {})}
+    if provider == "claude" and config.PROVIDER != "claude" and not (result.get("claude") or {}).get("error"):
+        # Back to Claude from another provider.
+        if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+            result["claude"] = {"ok": False, "error": "Paste your Claude key first."}
+        else:
+            await other.use("claude")
+            unsaved = _save_settings({"TUTOR_PROVIDER": "claude"})
+            log.info("The tutor now runs on Claude, as set on the page.")
             result["claude"] = {"ok": True, **({"warning": unsaved} if unsaved else {})}
     if voice_key:
         problem = await _try_voice_key(voice_key)
@@ -763,6 +862,28 @@ def patch_subject(subject_id: str, body: SubjectPatch):
     return store.update_subject(subject_id, body.name, body.description)
 
 
+@app.delete("/api/subjects/{subject_id}")
+async def delete_subject(subject_id: str):
+    """Delete a subject (the learner confirmed it on the page). Not while something of it is in use: a session
+    still open in it would go on writing to a folder that has gone."""
+    subject = _subject_or_404(subject_id)
+    if any(s.subject_id == subject_id and not s.ended for s in sessions.values()):
+        raise HTTPException(409, f"A session is open in {subject['name']}. End it first, then delete the subject.")
+    if any(j["subject_id"] == subject_id and j["status"] in ("processing", "reading") for j in jobs.values()):
+        raise HTTPException(409, f"A file is still being read into {subject['name']}. Wait for it, or stop it, first.")
+    try:
+        kept = await asyncio.to_thread(store.delete_subject, subject_id)
+    except OSError as e:
+        log.error(f"Deleting subject {subject_id} failed ({type(e).__name__}: {e.strerror or e})")
+        raise HTTPException(500, f"{subject['name']} couldn't be deleted ({e.strerror or type(e).__name__}). Is one "
+                                 "of its files open in another program?")
+    for job_id in [k for k, j in jobs.items() if j["subject_id"] == subject_id]:
+        jobs.pop(job_id, None)
+    forget_index(subject_id)
+    log.info(f"Subject {subject_id} was deleted (kept in {kept}).")
+    return {"deleted": subject["name"], "kept_in": str(kept)}
+
+
 @app.put("/api/subjects/{subject_id}/topic")
 def edit_topic(subject_id: str, body: TopicEdit):
     _subject_or_404(subject_id)
@@ -891,8 +1012,10 @@ async def _run_ingest(job_id: str, subject_id: str, incoming: Path, dest: Path, 
                 digest = await asyncio.to_thread(ingest.file_digest, incoming)
                 done, _ = await asyncio.to_thread(ingest.load_partial, subject_id, digest)
                 read = len([n for n in done if 1 <= n <= e.pages])  # from a reading that was cut short
-                jobs[job_id].update(status="scanned", since=time.time(), pages=e.pages, read=read, can_read=True,
-                                    estimate=reader.estimate(e.pages - read),
+                # (Only Claude: these requests carry the PDF's pages themselves.)
+                jobs[job_id].update(status="scanned", since=time.time(), pages=e.pages, read=read,
+                                    can_read=not other.active(),
+                                    estimate=None if other.active() else reader.estimate(e.pages - read),
                                     incoming=str(incoming), dest=str(dest))
                 kept = True
             except Exception as e:  # noqa: BLE001 - whatever it was, the learner is told and the server carries on
@@ -913,6 +1036,8 @@ def _claude_problem(e: Exception) -> str:
     """Why a request to Claude outside a session didn't work, in words for the learner."""
     if isinstance(e, reader.ReaderError):
         return str(e)
+    if isinstance(e, other.OtherError):
+        return _other_problem(e)
     if isinstance(e, anthropic.APIConnectionError):
         return "Couldn't reach Claude. Check the connection."
     if isinstance(e, anthropic.APIStatusError):
@@ -936,6 +1061,8 @@ async def read_scanned_file(subject_id: str, job_id: str):
     if (not job or job["subject_id"] != subject_id or not job.get("can_read")
             or job["status"] not in ("scanned", "error")):
         raise HTTPException(404, "That file is no longer waiting to be read. Add it again.")
+    if other.active():
+        raise HTTPException(409, reader.ONLY_CLAUDE)
     job.update(status="reading", stop=False)
     job.pop("error", None)
     _spawn(_run_reading(job_id))
@@ -1253,6 +1380,8 @@ async def session_turn(session_id: str, body: Turn):
                 async for event in s.turn(kind, text, body.interrupted_after, body.files[:attachments.MAX_PER_MESSAGE],
                                           overlapped=body.overlapped):
                     await queue.put(event)
+            except other.OtherError as e:
+                await queue.put({"type": "error", "message": _other_problem(e), **({"retry": False} if e.kind == "key" else {})})
             except anthropic.AuthenticationError:
                 await queue.put({"type": "error", "retry": False, "message": _key_help(rejected=True)})
             except anthropic.RateLimitError:
