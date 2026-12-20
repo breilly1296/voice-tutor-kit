@@ -1,0 +1,44 @@
+{
+ "provider": "Summit",
+ "version": "2026",
+ "notes": "A made-up course used by the tests and as an example of a course map. See docs/using-it.md for what each field means.",
+ "links": {
+  "home": "https://learn.example.com/",
+  "practice": "https://learn.example.com/practice",
+  "flashcards": "https://learn.example.com/flashcards"
+ },
+ "units": [
+  {
+   "code": "A1",
+   "title": "The accounting cycle",
+   "url": "https://learn.example.com/units/a1",
+   "modules": [
+    {"code": "A1-M1", "title": "Debits and credits", "videos": 6, "video_min": 150, "mcqs": 24, "mcq_min": 45, "tbss": 2, "tbs_min": 30, "state": "new"},
+    {"code": "A1-M2", "title": "Adjusting entries", "videos": 4, "video_min": 60, "mcqs": 20, "mcq_min": 36, "tbss": 1, "tbs_min": 15, "state": "partial", "done": {"videos": true}},
+    {"code": "A1-M3", "title": "Closing the books", "videos": 3, "video_min": 40, "mcqs": 15, "state": "done", "done": {"videos": true, "mcqs": true}, "first_attempt": {"correct": 8, "total": 15, "note": "rushed"}}
+   ]
+  },
+  {
+   "code": "A2",
+   "title": "Receivables and inventory",
+   "url": "https://learn.example.com/units/a2",
+   "modules": [
+    {"code": "A2-M1", "title": "Bad debts", "videos": 5, "video_min": 90, "mcqs": 22, "mcq_min": 40, "tbss": 2, "tbs_min": 30},
+    {"code": "A2-M2", "title": "Inventory costing", "videos": 4, "video_min": 70, "mcqs": 18, "tbss": 1}
+   ]
+  },
+  {
+   "code": "A3",
+   "title": "Long-lived assets",
+   "url": "https://learn.example.com/units/a3",
+   "modules": [
+    {"code": "A3-M1", "title": "Depreciation", "videos": 4, "video_min": 80, "mcqs": 20, "mcq_min": 36, "tbss": 2, "tbs_min": 30}
+   ]
+  }
+ ],
+ "exams": [
+  {"code": "ME1", "title": "Mini Exam 1", "covers": ["A1", "A2"], "after": "A2", "minutes": 75, "url": "https://learn.example.com/exams/me1/view"},
+  {"code": "SE1", "title": "Simulated Exam 1", "minutes": 240, "url": "https://learn.example.com/exams/se1/view"},
+  {"code": "FINAL", "title": "Final Simulated Exam", "simulated": true, "minutes": 240, "url": "https://learn.example.com/exams/final/view"}
+ ]
+}

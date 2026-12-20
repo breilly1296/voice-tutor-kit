@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.png binary
+# A batch file is read by Windows, which wants its own line endings: kept exactly as written, whatever downloads it.
+*.bat -text

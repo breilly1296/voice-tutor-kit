@@ -1,0 +1,10 @@
+# Only the code is uploaded to build the container. Never .env (keys), data/ or study files.
+*
+!Dockerfile
+!requirements.txt
+!tutor/
+!tutor/**
+!web/
+!web/**
+__pycache__/
+*.pyc

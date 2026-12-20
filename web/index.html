@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#1b1d20">
+  <title>Voice Tutor</title>
+  <!-- Lets a phone add the app to its home screen with its own icon. Sent with the sign-in, for the hosted copy. -->
+  <link rel="manifest" href="/static/manifest.webmanifest" crossorigin="use-credentials">
+  <!-- The tab's icon, with rounded corners. A browser that doesn't take an SVG asks for /favicon.ico, the same picture. -->
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Voice Tutor</div>
+    <select id="subjectSelect" aria-label="Subject"></select>
+    <button id="newSubjectBtn" class="ghost" aria-label="New subject">New<span class="wide-only"> subject</span></button>
+    <nav class="tabs" aria-label="Views">
+      <button class="tab" data-view="plan">Plan</button>
+      <button class="tab" data-view="calendar">Calendar</button>
+      <button class="tab active" data-view="session">Session</button>
+      <button class="tab" data-view="progress">Progress</button>
+      <button class="tab" data-view="materials">Materials</button>
+    </nav>
+    <div class="spacer"></div>
+    <span id="usage" class="muted small"></span>
+    <button id="settingsBtn" class="ghost">Settings</button>
+  </header>
+
+  <div id="banner" class="banner hidden" role="alert"></div>
+
+  <main>
+    <!-- Session -->
+    <section id="view-session" class="view">
+      <div class="session-bar">
+        <input id="focusInput" placeholder="Today's focus (optional), e.g. F2-M3 Thayer simulation, or 'quiz me on treasury stock'">
+        <button id="startBtn" class="primary">Start session</button>
+        <span id="tallyChip" class="tally hidden"></span>
+        <span id="sessionClock" class="clock hidden" role="timer" aria-label="Time in this session" title="Time in this session. Time spent paused isn't counted.">0:00</span>
+        <button id="pauseBtn" class="hidden" title="Stop the clock and the conversation until you're back">Pause</button>
+        <button id="endBtn" class="danger hidden">End session</button>
+      </div>
+      <div class="session-grid">
+        <div class="panel board-panel">
+          <div class="panel-head">
+            <span id="boardTitle">Whiteboard</span>
+            <div class="board-nav">
+              <button id="boardPrev" class="ghost small" title="Previous board">‹</button>
+              <span id="boardPos" class="muted small"></span>
+              <button id="boardNext" class="ghost small" title="Next board">›</button>
+            </div>
+          </div>
+          <div id="board" class="board">
+            <p class="muted">Problems, entries and working will appear here.</p>
+          </div>
+        </div>
+
+        <div class="panel talk-panel">
+          <div id="transcript" class="transcript">
+            <div class="hint">
+              <p><b>How it works.</b> Pick a subject, optionally type a focus, and press <b>Start session</b>.
+                The tutor talks; you answer out loud. It won't hand you answers: it asks the next question until you get there. If you're truly lost, say "walk me through it".</p>
+              <p><b>Hands-free</b> (default): just talk. Your turn is sent after a short pause.
+                <span class="keys-only">Press <kbd>Space</kbd> to cut the tutor off, <kbd>M</kbd> to mute the mic.</span>
+                <span class="touch-only">Tap <b>Stop talking</b> to cut the tutor off, the mic button to mute it, and <b>Send</b> to send what it has heard without waiting.</span>
+                Switch to push-to-talk in Settings if you think out loud with long pauses.</p>
+            </div>
+          </div>
+          <div id="statusLine" class="status-line"></div>
+          <div class="voice-bar">
+            <button id="micBtn" class="mic" title="Microphone on/off (M)" aria-pressed="false">
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/></svg>
+            </button>
+            <div class="voice-state">
+              <div id="stateLabel">Not in a session</div>
+              <div id="voiceTimings" class="voice-timings muted hidden" aria-live="off"></div>
+            </div>
+            <button id="stopSpeakBtn" class="ghost hidden" title="Stop the tutor talking (Space)">Stop talking</button>
+            <button id="repeatBtn" class="ghost" title="Say the last reply again">Repeat</button>
+          </div>
+          <div id="attachTray" class="attach-tray hidden" aria-label="Attached to your next message"></div>
+          <form id="textForm" class="text-form">
+            <button type="button" id="attachBtn" class="ghost" title="Attach screenshots, photos or files (or paste with Ctrl+V, or drop them here)">Attach</button>
+            <input id="attachInput" type="file" multiple hidden
+                   accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.txt,.md,.csv,.tsv,.json,.xlsx">
+            <input id="textInput" placeholder="Or type here and press Enter. Paste screenshots with Ctrl+V" autocomplete="off">
+            <button type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Plan -->
+    <section id="view-plan" class="view hidden">
+      <div id="planEmpty" class="panel hidden">
+        <h3>Build a study plan</h3>
+        <p class="muted small" id="planEmptyText">The plan schedules every remaining lesson, question set, practice test and exam up to your exam date, with tutor sessions in between, and re-plans itself whenever you get ahead or fall behind.</p>
+        <div class="plan-form">
+          <label><span class="goal-date">Exam date</span> <input id="pbExam" type="date"></label>
+          <label>Weekday minutes <input id="pbWeekday" type="number" min="0" max="960" step="15" value="120"></label>
+          <label>Weekend minutes <input id="pbWeekend" type="number" min="0" max="960" step="15" value="240"></label>
+          <label>Minutes left today <input id="pbToday" type="number" min="0" max="960" step="15" placeholder="normal"></label>
+          <button id="planBuildBtn" class="primary">Build my plan</button>
+        </div>
+      </div>
+
+      <div id="planMain" class="hidden">
+        <div class="plan-top">
+          <div class="panel plan-status">
+            <div class="plan-countdown"><span id="planDays"></span><span class="muted small" id="planExam"></span></div>
+            <div id="planPace" class="pace"></div>
+            <div class="bar"><div id="planBar"></div></div>
+            <div id="planPct" class="muted small"></div>
+          </div>
+          <div class="panel plan-today-head">
+            <div>
+              <h3 id="planTodayTitle">Today</h3>
+              <div id="planTodaySub" class="muted small"></div>
+            </div>
+            <button id="planStartBtn" class="primary big">Start today's session</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div id="planToday"></div>
+          <div class="row small muted">
+            <span>Different amount of time today?</span>
+            <input id="planDayMin" type="number" min="0" max="960" step="15" class="mini">
+            <span>min</span>
+            <button id="planDayBtn" class="small">Re-plan today</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Coming up</h3>
+          <div id="planUpcoming"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Whole plan</h3>
+            <button id="planAllBtn" class="ghost small">Show</button>
+          </div>
+          <div id="planAll" class="hidden"></div>
+        </div>
+
+        <details class="panel plan-settings">
+          <summary>Plan settings</summary>
+          <div class="plan-form">
+            <label><span class="goal-date">Exam date</span> <input id="psExam" type="date"></label>
+            <label>Weekday minutes <input id="psWeekday" type="number" min="0" max="960" step="15"></label>
+            <label>Weekend minutes <input id="psWeekend" type="number" min="0" max="960" step="15"></label>
+            <button id="planSaveBtn">Save and re-plan</button>
+          </div>
+          <p class="muted small">Ticking items off, or missing a day, re-plans automatically. Saving here only changes the dates and daily time; what you've done is kept.</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- Calendar: the plan's schedule a month at a time. For looking; items are ticked off on the Plan tab. -->
+    <section id="view-calendar" class="view hidden">
+      <div id="calEmpty" class="panel hidden">
+        <h3>No study plan yet</h3>
+        <p class="muted small">Build one on the Plan tab and its schedule shows here, day by day up to your exam.</p>
+        <div class="row"><button id="calToPlanBtn">Go to the Plan tab</button></div>
+      </div>
+      <div id="calMain" class="cal-layout hidden">
+        <div class="panel">
+          <div class="panel-head">
+            <h3 id="calTitle"></h3>
+            <div class="cal-nav">
+              <button id="calPrev" class="ghost small" title="Previous month" aria-label="Previous month">‹</button>
+              <button id="calTodayBtn" class="ghost small">Today</button>
+              <button id="calNext" class="ghost small" title="Next month" aria-label="Next month">›</button>
+            </div>
+          </div>
+          <div id="calGrid" class="cal-grid"></div>
+          <div id="calKey" class="cal-key muted small"></div>
+        </div>
+        <div id="calDay" class="panel cal-day" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- Progress -->
+    <section id="view-progress" class="view hidden">
+      <div class="progress-top">
+        <div class="panel left-off">
+          <h3>Where we left off</h3>
+          <div id="leftOff"></div>
+        </div>
+        <div class="panel counts" id="countsPanel">
+          <h3>Status</h3>
+          <div id="counts"></div>
+        </div>
+      </div>
+      <div class="panel hidden" id="ideasPanel">
+        <div class="panel-head">
+          <h3>Writing ideas</h3>
+          <a id="ideasExport" class="small" download>Download as Markdown</a>
+        </div>
+        <div id="ideas"></div>
+      </div>
+      <div class="panel" id="topicsPanel">
+        <div class="panel-head">
+          <h3>Topics</h3>
+          <input id="topicFilter" class="filter" placeholder="Filter topics…">
+        </div>
+        <div id="topics"></div>
+      </div>
+      <div class="panel">
+        <h3>Session log</h3>
+        <div id="sessionLog"></div>
+      </div>
+    </section>
+
+    <!-- Materials -->
+    <section id="view-materials" class="view hidden">
+      <div class="panel">
+        <h3>About this subject</h3>
+        <p class="muted small">The tutor reads this: the course, exam, textbook, exam date, anything about how you like to study.</p>
+        <textarea id="subjectDesc" rows="3"></textarea>
+        <div class="row"><button id="saveDescBtn">Save</button><span id="descSaved" class="muted small"></span></div>
+      </div>
+      <div class="panel">
+        <h3>Study materials</h3>
+        <p class="muted small">PDF, TXT or MD. The tutor searches these to find real problems and check answers against the official explanations. Large PDFs take a minute to process. A scanned PDF (pictures of pages) has no text to search: Claude can read it into text, and you are shown the cost before anything is spent.</p>
+        <label class="file-btn">Add files<input id="materialInput" type="file" multiple accept=".pdf,.txt,.md" hidden></label>
+        <div id="jobs"></div>
+        <div id="materials"></div>
+      </div>
+      <div class="panel" id="coursePanel">
+        <h3>Course map</h3>
+        <p class="muted small">What your course contains: its units, the modules in each with their video minutes and question counts, and its practice exams. A study plan is built from this, so a subject with a course map gets a <b>Plan</b> tab. Without one the subject is self-paced.</p>
+        <p id="courseStatus" class="small"></p>
+        <details id="courseDraftBox">
+          <summary>Draft one with Claude</summary>
+          <p class="muted small">Paste the course's contents page, syllabus or list of lessons (copied from its website or a PDF). Claude turns it into a course map below for you to check and correct. Nothing is saved until you press Save. This uses your Claude credits: usually a few cents.</p>
+          <textarea id="courseSource" rows="6" placeholder="Paste the contents page, syllabus or list of lessons here"></textarea>
+          <label class="small">Or draft from a material's own contents page and page headers
+            <select id="courseMaterial"><option value="">(none)</option></select></label>
+          <div class="row"><button id="courseDraftBtn">Draft with Claude</button><span id="courseDraftNote" class="muted small"></span></div>
+        </details>
+        <textarea id="courseText" class="code" rows="14" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Course map (JSON)" placeholder='{"provider": "…", "units": [{"code": "U1", "title": "…", "modules": [{"code": "U1-M1", "title": "…", "video_min": 45, "mcqs": 30}]}]}'></textarea>
+        <div id="courseIssues"></div>
+        <div class="row"><button id="courseSaveBtn">Save</button><button id="courseCheckBtn" class="ghost">Check</button><button id="courseRevertBtn" class="ghost hidden">Discard changes</button><span id="courseSaved" class="muted small"></span></div>
+      </div>
+      <div class="panel">
+        <h3>Import a topic tracker</h3>
+        <p class="muted small">An .xlsx or .csv with <b>Module</b> and <b>Topic</b> columns (and optionally Section, Status, Notes). Existing topics are kept.</p>
+        <label class="file-btn">Import tracker<input id="trackerInput" type="file" accept=".xlsx,.csv" hidden></label>
+        <span id="importResult" class="muted small"></span>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="settingsDlg">
+    <form method="dialog" class="dlg">
+      <h3>Settings</h3>
+      <label>Voice <select id="voiceSelect"></select></label>
+      <p id="voiceHint" class="muted small hidden"></p>
+      <label>Speaking rate <input id="rateInput" type="range" min="0.8" max="1.2" step="0.05"> <span id="rateVal"></span></label>
+      <fieldset>
+        <legend>Talking to the tutor</legend>
+        <label class="inline"><input type="radio" name="mode" value="handsfree"> Hands-free: sends after you pause</label>
+        <label class="inline"><input type="radio" name="mode" value="ptt"> <span>Push-to-talk: hold <span class="keys-only"><kbd>Space</kbd> or </span>the mic button while you speak</span></label>
+      </fieldset>
+      <label>Pause before sending (hands-free) <input id="silenceInput" type="range" min="800" max="5000" step="100"> <span id="silenceVal"></span></label>
+      <label><span>Pause before sending while the tutor just listens (<span class="keys-only">Enter</span><span class="touch-only">Send</span> sends now)</span> <input id="thinkInput" type="range" min="3000" max="15000" step="500"> <span id="thinkVal"></span></label>
+      <p class="muted small">The tutor just listens when you read a question out or think aloud. <span class="keys-only">Enter</span><span class="touch-only">Send with the text box empty</span> sends what it has heard at once.</p>
+      <label class="inline"><input id="bargeInput" type="checkbox"> I'm wearing headphones: keep the mic open while the tutor talks, so I can interrupt by speaking</label>
+      <label>Speech recognition language <input id="langInput" placeholder="en-US"></label>
+      <label class="inline"><input id="cloudSpeechInput" type="checkbox"> If this browser can't recognise speech on the device, let it send my voice to its online speech service (Google's in Chrome, Microsoft's in Edge, Apple's in Safari)</label>
+      <p id="speechHint" class="muted small"></p>
+      <label class="inline"><input id="termsInput" type="checkbox"> Recognise this subject's terms (uses the browser's on-device speech recognition, with the words from your tracker; downloads a language pack once)</label>
+      <p id="termsHint" class="muted small"></p>
+      <label class="inline"><input id="timingsInput" type="checkbox"> Show voice timings under the mic: how long hearing you took, and how long after your last word it was sent</label>
+      <div class="row">
+        <button type="button" id="testVoiceBtn" class="ghost">Test voice</button>
+        <button type="button" id="keysBtn" class="ghost hidden">API keys</button>
+        <div class="spacer"></div>
+        <button value="close" class="primary">Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- The app's two keys, put in here instead of by editing the .env file: opens by itself as "Welcome" while
+       there is no working Claude key, and from Settings afterwards. Only in the app on your own computer. -->
+  <dialog id="keysDlg">
+    <form class="dlg" id="keysForm">
+      <h3 id="keysTitle">API keys</h3>
+      <p id="keysIntro" class="muted"></p>
+      <div class="key-step">
+        <label><span><b>1. Claude key</b> (needed): the tutor itself</span>
+          <input id="claudeKeyInput" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <p class="muted small">Sign in at <a href="https://platform.claude.com/keys/api-keys" target="_blank" rel="noopener noreferrer">platform.claude.com</a> (or create an account there), press <b>Create key</b>, and paste the key here. The tutor is paid for from that account's credit, so add some first, under <a href="https://platform.claude.com/spending/billing" target="_blank" rel="noopener noreferrer">Billing</a>.</p>
+        <p id="claudeKeyNote" class="key-note small hidden"></p>
+      </div>
+      <div class="key-step">
+        <label><span><b>2. Voice key</b> (optional): a more natural voice, from ElevenLabs</span>
+          <input id="voiceKeyInput" class="secret" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <p class="muted small">At <a href="https://elevenlabs.io/" target="_blank" rel="noopener noreferrer">elevenlabs.io</a>, under Developers › API keys, create a key with access to Text to Speech and Voices (read). Without one the tutor speaks in one of your browser's free voices, which sound more like a machine.</p>
+        <p id="voiceKeyNote" class="key-note small hidden"></p>
+      </div>
+      <div class="row">
+        <div class="spacer"></div>
+        <button type="button" id="keysLaterBtn" class="ghost">Not now</button>
+        <button id="keysSaveBtn" class="primary">Check and save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- End session asks first: ending can't be undone, and on a phone a second tap on Start lands on End. -->
+  <dialog id="endDlg">
+    <form method="dialog" class="dlg">
+      <h3>End this session?</h3>
+      <p class="muted">The tutor sums up and records your progress, and the next session starts fresh. To stop for a while instead, use Pause.</p>
+      <div class="row">
+        <div class="spacer"></div>
+        <button value="cancel" class="ghost" autofocus>Keep going</button>
+        <button value="end" class="danger">End session</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="subjectDlg">
+    <form method="dialog" class="dlg" id="subjectForm">
+      <h3>New subject</h3>
+      <label>Name <input id="newSubjectName" required placeholder="e.g. CPA FAR"></label>
+      <label>Kind
+        <select id="newSubjectStyle">
+          <option value="">A course: tutored, with questions and a topic tracker</option>
+          <option value="discussion">A book club: open conversation, kept as writing ideas</option>
+        </select>
+      </label>
+      <label>About it (optional) <textarea id="newSubjectDesc" rows="3" placeholder="Course, exam, textbook, exam date…"></textarea></label>
+      <div class="row">
+        <div class="spacer"></div>
+        <button value="cancel" class="ghost" formnovalidate>Cancel</button>
+        <button value="create" class="primary">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
