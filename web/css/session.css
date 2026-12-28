@@ -1,0 +1,192 @@
+/* The Session tab: the page before a session, the conversation, the voice, and what goes with your next message.
+   Which of its parts are on show goes by its stage (session.js). */
+#view-session:not([data-stage="before"]) > .start-page,
+#view-session[data-stage="before"] > .session-grid,
+#view-session:not([data-stage="during"]) :is(.session-bar, .text-form, .attach-tray),
+#view-session:not([data-stage="during"], [data-stage="after"]) .voice-bar,
+#view-session:not([data-stage="moved"]) .moved-card,
+#view-session:not([data-stage="back"]) > .back-bar,
+/* Once it has ended the voice row is there as long as the goodbye is. */
+body:not([data-voice="speaking"]) #view-session[data-stage="after"] .voice-bar { display: none; }
+
+/* Before a session. */
+.start-page { width: 100%; max-width: 640px; margin: auto; padding: var(--s4) 0; display: flex; flex-direction: column; gap: var(--s5); }
+.start-page > * { flex: none; }
+.start-now { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s4); }
+.start-next { display: flex; flex-direction: column; gap: var(--s2); font-size: var(--t-read); overflow-wrap: anywhere; }
+.start-next .small { font-size: var(--t-body); }
+.start-btn { padding: var(--s3) var(--s5); font-size: var(--t-read); }
+.start-wait:empty { position: absolute; } /* (no room is kept for it, and a screen reader hears what comes into it) */
+.start-chips { align-self: stretch; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--s2); }
+.start-chips:empty { display: none; }
+.start-chip { display: flex; flex-direction: column; min-width: 0; padding: var(--s2) var(--s3); text-align: left; }
+.start-chip .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.start-other { align-self: stretch; }
+.start-other form { display: flex; gap: var(--s2); margin-top: var(--s2); }
+.start-other input { flex: 1; min-width: 0; }
+.ask-terms { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.ask-terms p { color: var(--muted); outline: none; overflow-wrap: anywhere; }
+.start-page summary { color: var(--muted); }
+.start-page summary:hover { color: var(--ink); }
+.how ul { display: flex; flex-direction: column; gap: var(--s2); margin-top: var(--s3); padding-left: var(--s4); color: var(--ink-2); }
+.how.club .for-course, .how:not(.club) .for-club { display: none; }
+.open-card { display: flex; flex-direction: column; gap: var(--s3); overflow-wrap: anywhere; }
+.open-card blockquote { margin: 0; padding-left: var(--s3); border-left: 2px solid var(--line-strong); color: var(--ink-2); }
+.open-card .row { flex-wrap: wrap; }
+
+/* During one: what it is about, its clock, Pause and End. */
+.session-bar, .back-bar { display: flex; align-items: center; gap: var(--s2); }
+.session-about { flex: 1; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.back-bar h2 { flex: 1; min-width: 0; }
+/* Digits of equal width, so nothing shifts as it counts. */
+.clock { padding: 0 var(--s1); min-width: 5ch; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+.clock.paused { color: var(--warn); }
+.tally { color: var(--muted); font-size: var(--t-small); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* minmax(0, …) stops long content from widening a column and squeezing the other. */
+.session-grid {
+  flex: 1; min-height: 0; display: grid; gap: var(--s3);
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+}
+.board-panel, .talk-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.talk-panel { position: relative; }
+.talk-panel.dropping { outline: 2px dashed var(--accent-text); outline-offset: -6px; }
+
+/* The conversation. The tutor's words are what the page is about: plain, and large. Yours are in a box at the right. */
+.transcript { /* (relative: what is hidden in it for a screen reader scrolls with it, instead of making the page scroll) */
+  position: relative; flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: var(--s3);
+}
+.transcript > * { flex: none; }
+.bubble { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble:is(.tutor, .learner) { font-size: var(--t-read); }
+.bubble.tutor { align-self: flex-start; max-width: var(--measure); }
+.bubble.learner { align-self: flex-end; max-width: 88%; padding: var(--s2) var(--s3); border-radius: var(--radius); background: var(--panel-2); }
+.bubble.draft { color: var(--ink-2); background: none; box-shadow: inset 0 0 0 1px var(--line-strong); }
+.bubble.note { align-self: center; color: var(--muted); font-size: var(--t-small); text-align: center; }
+.bubble.error {
+  align-self: stretch; padding: var(--s2) var(--s3); border: 1px solid var(--danger-line); border-radius: var(--radius-s); background: var(--danger-soft);
+}
+.bubble.error .row { flex-wrap: wrap; margin-top: var(--s2); }
+/* What the tutor is doing, where its words will be. It says so only if that takes a moment. */
+.doing { display: inline-flex; align-items: center; gap: var(--s2); color: var(--muted); font-size: var(--t-body); }
+.words:not(:empty) ~ .doing { display: flex; margin-top: var(--s2); }
+.doing .dots { display: inline-flex; gap: var(--s1); }
+.dots i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: think 1.2s infinite; }
+:is(.dots, .voice-pic) i:nth-child(2) { animation-delay: .15s; }
+:is(.dots, .voice-pic) i:nth-child(3) { animation-delay: .3s; }
+.voice-pic i:nth-child(4) { animation-delay: .45s; }
+.doing .secs { font-variant-numeric: tabular-nums; }
+@keyframes think { 0%, 60%, 100% { opacity: .35; } 30% { opacity: 1; } }
+/* There is more below: they had gone back up to read. */
+.new-reply {
+  position: relative; z-index: 2; flex: none; align-self: center; height: 40px; margin: -48px 0 8px; /* (it takes no room) */
+  background: var(--panel-2); box-shadow: 0 4px 16px rgba(0, 0, 0, .45);
+}
+
+/* Something to decide in the conversation, or how the session ended. */
+.talk-card, .moved-card {
+  display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4); border-radius: var(--radius); background: var(--panel-2);
+}
+.talk-card .row { flex-wrap: wrap; }
+.talk-card h3 { font-size: var(--t-read); }
+/* The card has the main button: the one above says the same, or the opposite, more quietly. */
+#view-session:has(.talk-card:not(.recap) .primary) #pauseBtn { background: transparent; border-color: var(--edge); color: inherit; font-weight: inherit; }
+.moved-card { align-items: flex-start; margin-top: var(--s3); }
+.recap dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s1) var(--s4); }
+.recap dt { grid-column: 1; color: var(--muted); }
+.recap dd { grid-column: 2; margin: 0; overflow-wrap: anywhere; }
+
+/* The voice: whose turn it is, at a glance and out of the corner of an eye. Filled green mic: it hears you. The ring and the
+   green bars: it is hearing you now. Blue bars: the tutor is speaking. Dots: it is thinking. Amber: it waits for you to press
+   something. A state that lasts a moment only doesn't show (the .15s). */
+.voice-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); margin-top: var(--s2); padding-top: var(--s3); border-top: 1px solid var(--line); }
+.voice-bar > :is(button, .voice-pic) { flex: none; }
+.mic {
+  width: 48px; height: 48px; padding: 0; border: 2px solid var(--edge); border-radius: 50%; display: grid; place-items: center;
+  color: var(--muted); background: var(--panel-2); transition: background-color .15s .15s, color .15s .15s, border-color .15s .15s;
+  /* Held down to talk: a long press mustn't scroll, select text or open the phone's menu. */
+  touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+}
+.mic[aria-pressed="true"] { border-color: var(--accent-text); color: var(--accent-text); } /* on, and at rest while the tutor speaks */
+.mic[aria-pressed="true"].live { border-color: var(--accent); color: var(--accent-ink); background: var(--accent); }
+.mic .slash { display: none; }
+[data-voice="muted"] .mic { border-color: var(--warn); color: var(--warn); }
+[data-voice="muted"] .mic .slash { display: inline; }
+[data-voice="hearing"] .mic { animation: heard 1.3s infinite; }
+@keyframes heard { from { box-shadow: 0 0 0 0 rgba(127, 207, 178, .5); } 70%, to { box-shadow: 0 0 0 12px rgba(127, 207, 178, 0); } }
+.voice-pic { display: flex; align-items: center; justify-content: center; gap: 4px; width: 28px; height: 24px; color: var(--muted); transition: color .15s .15s; }
+.voice-pic i { width: 4px; height: 24px; border-radius: 2px; background: currentColor; transform: scaleY(.17); transition: transform .15s .15s; }
+:is([data-voice="listening"], [data-voice="hearing"]) .voice-pic { color: var(--accent-text); }
+[data-voice="speaking"] .voice-pic { color: var(--course); }
+:is([data-voice="muted"], [data-voice="paused"], [data-voice="ready"]) .voice-pic { color: var(--warn); }
+[data-voice="hearing"] .voice-pic i { transform: scaleY(.5); animation: level .45s ease-in-out infinite alternate; }
+[data-voice="speaking"] .voice-pic i { transform: scaleY(.8); animation: level .7s ease-in-out infinite alternate; }
+[data-voice="thinking"] .voice-pic i { animation: think 1.2s infinite; }
+@keyframes level { from { transform: scaleY(.25); } }
+.voice-state { flex: 1 1 80px; min-width: 80px; }
+#stateLabel { font-weight: 600; }
+.voice-timings { font-size: var(--t-small); overflow-wrap: anywhere; }
+
+/* Your next message. The box grows with what is in it. */
+.text-form { display: flex; align-items: flex-end; gap: var(--s2); margin-top: var(--s3); }
+.text-form textarea { flex: 1; min-width: 0; max-height: 30vh; field-sizing: content; resize: none; }
+.text-form textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.text-form button { flex: none; }
+.attach-tray { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); max-height: 30vh; overflow: auto; }
+.att-chip {
+  display: flex; align-items: center; gap: var(--s2); max-width: 100%; padding: 3px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--panel-2); font-size: var(--t-small);
+}
+.att-chip img { flex: none; width: 36px; height: 36px; object-fit: cover; border-radius: 5px; }
+.att-chip .att-name { min-width: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-chip > .att-name:first-child { padding-left: var(--s2); }
+.att-chip.error { border-color: var(--danger-line); background: var(--danger-soft); }
+.att-chip.error .att-name { max-width: 420px; white-space: normal; color: var(--danger); }
+.att-x { flex: none; border: 0; padding: var(--s1) var(--s2); color: var(--muted); line-height: 1; }
+.att-x:hover { color: var(--ink); }
+:is(.att-chip.uploading, .coming) { opacity: .6; }
+.bubble-files { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2); margin-top: var(--s2); white-space: normal; }
+.words:empty + .bubble-files { margin-top: 0; }
+.bubble-files img { display: block; max-width: 220px; max-height: 160px; border-radius: var(--radius-s); }
+.bubble-files a img { cursor: zoom-in; }
+.file-chip {
+  display: inline-block; padding: var(--s1) var(--s2); border: 1px solid var(--edge); border-radius: var(--radius-s);
+  background: var(--panel); color: var(--ink); font-size: var(--t-small); text-decoration: none;
+}
+.file-chip.coming { border-color: var(--line-strong); }
+.file-sent { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); }
+a.file-chip:hover { background: var(--panel-2); }
+
+@media (max-width: 900px) {
+  /* Stacked: how the board and the conversation share the height is in board.css (showPanes). Whatever stands under the
+     conversation (files, a long answer in the box), it keeps four lines, and the board gives way. */
+  .session-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(min-content, 1fr); }
+  body:not(.typing) .transcript { flex-basis: 96px; }
+  .attach-tray { flex-wrap: nowrap; }
+  .att-chip { flex: none; max-width: 80%; }
+}
+/* A phone on its side is too short to stack them: the board and the conversation stay side by side. */
+@media (min-width: 560px) and (max-width: 900px) and (max-height: 500px) and (orientation: landscape) {
+  .session-grid { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+}
+/* The whole page scrolls (base.css): what scrolls inside it leaves room to get past, and hands the scrolling on. */
+@media (max-height: 560px) {
+  .board, .transcript { max-height: 70vh; overscroll-behavior: auto; }
+}
+@media (max-width: 700px) {
+  .session-grid > .panel { padding: var(--s3); }
+  .start-btn { align-self: stretch; }
+  .voice-bar { gap: var(--s2); }
+}
+@media (pointer: coarse) {
+  .att-x { min-width: 40px; }
+  .file-chip { display: inline-flex; align-items: center; min-height: 40px; }
+  .file-sent .link { padding: var(--s3) 0; margin: calc(-1 * var(--s3)) 0; } /* (room for a finger, and no more to look at) */
+  .text-form textarea { min-height: 40px; }
+}
+/* A phone with its keyboard open has about 350px left: they go to the board, the last lines of the conversation and the box. */
+body.typing :is(.topbar, .session-bar, .voice-bar) { display: none; }
+body.typing main { flex: 1; min-height: 0; padding: var(--s1); overflow: hidden; }
+body.typing .session-grid { gap: var(--s1); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+body.typing .session-grid > .panel { padding: var(--s2); }

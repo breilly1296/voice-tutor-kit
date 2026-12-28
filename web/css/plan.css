@@ -1,0 +1,166 @@
+/* The Plan tab, and one item of the plan wherever it is shown. (The course map, which is edited at #plan/map: course.css.) */
+
+.plan-page, .plan-main { display: flex; flex-direction: column; gap: var(--s3); }
+.plan-main > * { min-width: 0; }
+.plan-page p, .item-alone p { max-width: var(--measure); }
+
+/* Fields side by side, each under its name, with the button that saves them. */
+.fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3); }
+.fields > * { min-width: 0; }
+.fields > label { display: flex; flex-direction: column; gap: var(--s1); color: var(--muted); font-size: var(--t-small); }
+.fields > label > :is(input, select) { color: var(--ink); font-size: var(--t-body); }
+.fields input[inputmode="numeric"] { width: 88px; }
+.fields .problem { flex: 1 0 100%; }
+.fields > div { display: flex; flex-wrap: wrap; gap: var(--s2); } /* its buttons, which stay together */
+.fields :is(input, select, button) { min-height: 40px; } /* as tall as a box for a date, so that they stand in line */
+@media (pointer: coarse) {
+  .fields > label > :is(input, select) { font-size: 16px; } /* (with smaller letters an iPhone enlarges the page) */
+}
+
+/* No plan yet. */
+.plan-empty { display: flex; flex-direction: column; gap: var(--s4); }
+#planBegin { display: flex; flex-direction: column; gap: var(--s4); }
+.ways { padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s2); }
+.ways li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); }
+.ways button { min-width: 160px; }
+
+/* Today. */
+.plan-today { display: flex; flex-direction: column; gap: var(--s3); }
+.today-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.today-head button.primary { flex: none; }
+#planClock { padding: var(--s2) var(--s3); border-radius: var(--radius-s); background: var(--panel-2); }
+#planDoneTitle { color: var(--muted); }
+.items { padding: 0; list-style: none; }
+.plan-item {
+  display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 0 var(--s2); padding: var(--s2) 0;
+  border-top: 1px solid var(--line);
+}
+/* The circle: 28 px to look at, 40 px to press. */
+.tick { width: 40px; height: 40px; padding: 0; border: none; border-radius: 50%; display: grid; place-items: center; }
+.tick svg {
+  width: 28px; height: 28px; padding: 3px; border: 2px solid var(--edge); border-radius: 50%;
+  color: var(--accent-ink);
+}
+.tick:hover { background: none; }
+.tick:hover svg { border-color: var(--accent-text); }
+.tick[aria-checked="true"] svg { border-color: var(--accent); background: var(--accent); }
+.tick[aria-checked="mixed"] svg { border-color: var(--accent-border); color: var(--accent-text); }
+.item-body, .item-alone { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.item-body { padding: var(--s1) 0; }
+.item-title { overflow-wrap: anywhere; }
+.plan-item.now .item-title { font-size: var(--t-read); }
+/* A title that unfolds the item, with an arrow after it that says so. */
+.item-title button {
+  border: none; padding: 0; background: none; text-align: left; font-weight: inherit; line-height: inherit;
+}
+.item-title button::after {
+  content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 var(--s1) 2px var(--s2);
+  border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.item-title button[aria-expanded="true"]::after { margin-bottom: -2px; transform: rotate(-135deg); }
+.item-title button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.plan-item:not([data-state="todo"]) .item-title { color: var(--muted); }
+.item-meta { color: var(--muted); font-size: var(--t-small); }
+.item-how { white-space: pre-line; overflow-wrap: anywhere; }
+.tag {
+  display: inline-block; max-width: min(240px, 100%); padding: 1px var(--s2); border-radius: 10px; overflow: hidden;
+  vertical-align: bottom;
+  font-size: var(--t-small); font-weight: 600; text-overflow: ellipsis; white-space: nowrap;
+  background: var(--accent-soft); color: var(--accent-text);
+}
+.tag.course { background: var(--course-soft); color: var(--course); }
+.tag.exam { background: var(--warn-soft); color: var(--warn); }
+.item-acts { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.item-acts + .item-acts { margin-top: var(--s1); }
+/* A button without an edge at the start of a line: its words stand under those above. */
+:is(.item-acts, .plan-notes section) > .ghost:first-child, .plan-notes section > .ghost:last-child {
+  margin-left: calc(-1 * var(--s2));
+}
+.item-form { padding: var(--s3); border-radius: var(--radius-s); background: var(--panel-2); }
+.item-form > p:not(.problem) { flex: 1 0 100%; }
+.clock-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); }
+.clock-line p { font-variant-numeric: tabular-nums; }
+.clock-line.back {
+  padding: var(--s2) var(--s3); border: 1px solid var(--accent-border); border-radius: var(--radius-s);
+  background: var(--accent-soft);
+}
+
+/* How it stands. */
+.plan-pace { display: flex; flex-direction: column; gap: var(--s2); }
+.plan-pace > #planExam { margin-top: calc(-1 * var(--s2)); }
+.plan-pace > .row { flex-wrap: wrap; }
+[data-status="on_track"], [data-status="done"] { color: var(--accent-text); }
+[data-status="tight"] { color: var(--warn); }
+[data-status="behind"] { color: var(--danger); }
+.bar { height: var(--s2); border-radius: var(--s1); background: var(--edge); overflow: hidden; }
+:is(.plan-item, .item-alone) .bar { max-width: 320px; }
+.bar > i { display: block; width: 0; height: 100%; border-radius: var(--s1); background: var(--accent-text); }
+.plan-notes { columns: 2; column-gap: var(--s5); }
+.plan-notes > section {
+  display: flex; flex-direction: column; align-items: flex-start; gap: var(--s2); break-inside: avoid;
+  padding-bottom: var(--s4);
+}
+.plan-notes > .long { break-inside: auto; } /* it goes on in the second column */
+.plan-notes .plan-list { align-self: stretch; }
+.plan-list { padding: 0; list-style: none; }
+.plan-list li {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s2); padding: var(--s1) 0;
+  break-inside: avoid;
+}
+.plan-list button.ghost { flex: none; }
+:is(.plan-list, #planClock) .link { text-align: left; overflow-wrap: anywhere; }
+
+/* Coming up: a day after the other, in two columns where there is room. */
+.days { margin-top: var(--s2); columns: 2; column-gap: var(--s5); }
+.day { break-inside: avoid; padding: var(--s2) 0; border-top: 1px solid var(--line); }
+.day .muted, .day-line .muted, .step .muted, .unit .muted { font-weight: 400; font-variant-numeric: tabular-nums; }
+.day ul, .cal-list { margin: 0 calc(-1 * var(--s2)); padding: 0; list-style: none; }
+.day-line {
+  display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; align-items: baseline; gap: var(--s2); width: 100%;
+  padding: var(--s1) var(--s2); border-color: transparent; text-align: left;
+}
+.day-line .tag { justify-self: start; max-width: 100%; }
+.day-line .what { overflow-wrap: anywhere; }
+.day-line:not([data-state="todo"]) .what { color: var(--muted); }
+
+/* The whole plan, and the settings: folded away under their titles. */
+.plan-main > details > summary h2, .unit summary h3 { display: inline; }
+.plan-main > details[open] > summary { margin-bottom: var(--s3); }
+.unit { padding: var(--s2) 0; border-top: 1px solid var(--line); }
+.unit ul { padding: var(--s1) 0 0; list-style: none; }
+.unit li {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--s1) var(--s4); padding: var(--s2) 0;
+}
+.unit li p { overflow-wrap: anywhere; }
+.steps { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); }
+.step { padding: 3px var(--s2); font-size: var(--t-small); }
+.step[data-state="done"] { border-color: transparent; background: var(--accent-soft); }
+.step:is([data-state="left_out"], [data-state="no_room"]) { border-style: dashed; }
+#planSettings > h3 { margin: var(--s4) 0 var(--s2); }
+#planSettings > p, #planCopies > .row { margin-top: var(--s2); }
+
+.course-panel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); }
+.course-panel > div:first-child { flex: 1 1 320px; }
+.course-panel .row { flex-wrap: wrap; }
+
+/* What stands last can be scrolled clear of a notice, which lies over the foot of the window. (On a phone it is at the top.) */
+@media (min-width: 701px) and (min-height: 561px) {
+  .plan-page { padding-bottom: 64px; }
+}
+/* A wide window: how it stands beside today, the rest across both. */
+@media (min-width: 1000px) {
+  .plan-main { display: grid; grid-template-columns: minmax(0, 1fr) 336px; align-items: start; }
+  .plan-main > .plan-wide { grid-column: 1 / -1; }
+}
+@media (max-width: 900px) {
+  .days, .plan-notes { columns: 1; }
+}
+@media (max-width: 700px) {
+  .day-line { grid-template-columns: 64px minmax(0, 1fr) auto; }
+  .today-head { flex-direction: column; }
+  .today-head button.primary { width: 100%; }
+  .unit li { grid-template-columns: 1fr; }
+  :is(#planBuild, #planSettingsForm) { display: grid; grid-template-columns: 1fr 1fr; }
+  :is(#planBuild, #planSettingsForm) :is(input, button) { width: 100%; }
+  :is(#planBuild, #planSettingsForm) > :not(label:nth-of-type(2), label:nth-of-type(3)) { grid-column: 1 / -1; }
+}

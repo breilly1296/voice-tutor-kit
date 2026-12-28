@@ -1,0 +1,395 @@
+/* The look of the app, in one place.
+
+   Four sizes of text, five of space, and no others. A green fill is the one main action on the screen. An edge means "you
+   can press this or type in it"; panels have none, their fill sets them apart. Each colour is a variable here, and every
+   text colour reads at 4.5:1 or better on the surfaces it sits on. */
+:root {
+  color-scheme: dark;             /* native controls, scrollbars and pickers go dark too */
+
+  --t-title: 22px;                /* the day, the page's title */
+  --t-read: 17px;                 /* what is read at length: the tutor's words, the whiteboard, a page of a book */
+  --t-body: 15px;                 /* everything else */
+  --t-small: 13px;                /* details */
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+
+  --radius: 12px;                 /* panels, dialogs */
+  --radius-s: 8px;                /* what can be pressed or typed in */
+  --column: 1080px;               /* the widest a page of text and lists gets */
+  --measure: 68ch;                /* the longest a line of reading gets */
+
+  --bg: #121315;                  /* the page */
+  --panel: #1b1d20;               /* cards and bars */
+  --panel-2: #25282c;             /* raised: table heads, your words, keys */
+  --field: #141518;               /* inputs */
+  --ink: #e7e5e0;
+  --ink-2: #c6c4be;
+  --muted: #9d9b94;
+  --line: #2d3034;                /* a rule between things */
+  --line-strong: #464a50;
+  --edge: #707379;                /* round what can be pressed or typed in: 3:1 or better against what it sits on */
+  --grid: #3a3d42;                /* table rules on the whiteboard */
+  --rule: #a3a099;                /* T-account, total and timeline lines */
+  --accent: #2f7a64;              /* filled: the main button, the mic (white text on it) */
+  --accent-ink: #ffffff;
+  --accent-text: #7fcfb2;         /* accent as text or a line on dark */
+  --accent-soft: #1b2c27;         /* tinted backgrounds: rule boxes, the picked answer */
+  --accent-border: #3f8a72;
+  --danger: #ef8a77;
+  --danger-fill: #b0473a;
+  --danger-soft: #35201d;
+  --danger-line: #5e3128;
+  --warn: #e4b84e;
+  --warn-soft: #302912;
+  --warn-line: #7a6320;
+  --course: #96b9ee;
+  --course-soft: #1e2a3b;
+  --s-progress: #4f3224;
+  --s-support: #4a3f17;
+  --s-demo: #1f4529;
+  --s-retain: #2f4b1e;
+
+  font: 400 var(--t-body)/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  accent-color: var(--accent-text);  /* checkboxes and sliders */
+  scrollbar-color: var(--line-strong) transparent;
+}
+/* Settings, Text size: what is read at length can be larger. */
+:root[data-reading="large"] { --t-read: 20px; }
+:root[data-reading="larger"] { --t-read: 24px; }
+
+a { color: var(--accent-text); }
+::placeholder { color: var(--muted); opacity: 1; }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+/* Places the page itself moves the keyboard to. They can't be pressed, so they get no ring. */
+:is(main, h1, h2, h3):focus-visible { outline: none; }
+
+* { box-sizing: border-box; }
+/* The page is exactly one window tall: panels scroll on their own instead of the page. */
+body { margin: 0; height: 100vh; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; }
+
+h1, h2, h3, h4, p, ul, ol, dl, fieldset { margin: 0; }
+h1, h2 { font-size: var(--t-title); font-weight: 650; line-height: 1.25; letter-spacing: -.01em; }
+h3 { font-size: var(--t-body); font-weight: 650; line-height: 1.35; }
+b, strong { font-weight: 650; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+/* a.button: something to download or open that looks like the buttons beside it. */
+button, a.button {
+  border: 1px solid var(--edge); background: transparent; border-radius: var(--radius-s);
+  padding: 7px var(--s3); line-height: 1.3; cursor: pointer; color: inherit; text-decoration: none;
+}
+button:hover, a.button:hover { background: var(--panel-2); }
+button:disabled { opacity: .5; cursor: default; }
+button[aria-busy="true"] { cursor: progress; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button.danger { background: var(--danger-fill); color: #fff; border-color: var(--danger-fill); font-weight: 600; }
+button.primary:hover, button.danger:hover { filter: brightness(1.12); }
+button.ghost { border-color: transparent; }
+button.small { padding: 3px var(--s2); font-size: var(--t-small); }
+/* A picture for a label (its name is in aria-label). */
+button.icon { display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; padding: 0; }
+button.icon.small { width: 28px; height: 28px; }
+/* A button that reads as part of the text around it. */
+button.link { border: none; padding: 0; background: none; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+input, select, textarea {
+  border: 1px solid var(--edge); border-radius: var(--radius-s); padding: 7px 10px; background: var(--field);
+}
+input[type="checkbox"], input[type="radio"], input[type="range"] { padding: 0; }
+input[aria-invalid="true"] { border-color: var(--danger); }
+select { text-overflow: ellipsis; }
+summary { cursor: pointer; }
+select option { background: var(--field); color: var(--ink); }
+textarea { width: 100%; resize: vertical; line-height: 1.45; }
+kbd { border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: var(--s1); padding: 0 5px; font-size: .87em; background: var(--panel-2); }
+/* Keyboard hints, and on a touch screen with no keyboard (a phone) what to tap instead. */
+.touch-only { display: none; }
+@media (hover: none) and (pointer: coarse) {
+  .keys-only { display: none; }
+  .touch-only { display: inline; }
+}
+.hidden { display: none !important; }
+/* For a screen reader only. */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.muted { color: var(--muted); }
+.small { font-size: var(--t-small); }
+.spacer { flex: 1; }
+.row { display: flex; gap: var(--s2); align-items: center; }
+.panel > .row, .dlg > .row { margin-top: var(--s1); }
+/* What is wrong, beside what it is about. */
+.problem { color: var(--danger); font-size: var(--t-small); }
+.problem:empty { display: none; }
+
+/* The first thing Tab reaches: past the header, to the tab on show. */
+.skip {
+  position: absolute; z-index: 60; top: -60px; left: var(--s2); padding: var(--s2) var(--s4);
+  border-radius: var(--radius-s); background: var(--accent); color: var(--accent-ink);
+}
+.skip:focus { top: var(--s2); }
+
+/* The header, in two rows: the subject, the session, its cost and Settings; then the tabs. A wide window has room for one
+   row, and for the app's name. */
+.topbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); padding: var(--s2) var(--s4);
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.brand {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  font-size: var(--t-body); white-space: nowrap;
+}
+.subject-pick { display: flex; align-items: center; gap: var(--s1); flex: 0 1 auto; min-width: 0; }
+#subjectSelect { flex: 1 1 220px; min-width: 0; max-width: 220px; }
+/* What is at the right-hand end. */
+.chip:not(.hidden), .chip.hidden + .cost { margin-left: auto; }
+.tabs { order: 1; flex: 1 0 100%; display: flex; gap: var(--s1); }
+.tab {
+  padding: 7px var(--s3); border-radius: var(--radius-s);
+  color: var(--muted); line-height: 1.3; text-decoration: none; white-space: nowrap;
+}
+.tab:hover { color: var(--ink); }
+.tab.active { background: var(--panel-2); color: var(--ink); font-weight: 600; }
+
+/* The session in progress. Its dot says at a glance what the words beside it say: green when the mic is open or the tutor is
+   talking, hollow while there is something to wait for, amber when it is up to you. */
+.chip {
+  display: inline-flex; align-items: center; gap: var(--s2); padding: 6px var(--s3);
+  border: 1px solid var(--edge); border-radius: var(--radius-s);
+  color: var(--ink); line-height: 1.3; text-decoration: none; white-space: nowrap;
+}
+.chip:hover { background: var(--panel-2); }
+.chip .dot { width: 10px; height: 10px; border: 2px solid var(--muted); border-radius: 50%; }
+.chip:is([data-kind="listening"], [data-kind="hearing"], [data-kind="speaking"]) .dot {
+  border-color: var(--accent-text); background: var(--accent-text);
+}
+.chip:is([data-kind="muted"], [data-kind="paused"]) .dot { border-color: var(--warn); background: var(--warn); }
+#chipTime, #costSum { font-variant-numeric: tabular-nums; }
+
+/* What opens under a button in the header (popup in base.js puts it in its place). */
+.popup {
+  position: fixed; z-index: 40; overflow: auto; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--panel-2); box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+}
+.menu { min-width: 200px; padding: var(--s1); }
+.menu button { display: block; width: 100%; padding: var(--s2) var(--s3); border: none; text-align: left; }
+.menu button:not(:disabled):hover, .menu button:focus-visible { background: var(--line-strong); }
+.menu button:focus-visible { outline-offset: -2px; }
+#costBox { width: min(340px, 100vw - 16px); padding: var(--s4); }
+#costBox > * + *, #costRows > * + * { margin-top: var(--s3); }
+#costOver:empty { display: none; }
+.cost-head { font-weight: 650; }
+.cost-row { display: grid; grid-template-columns: 1fr auto; gap: 0 var(--s3); }
+.cost-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.cost-row .muted { grid-column: 1 / -1; }
+
+.banner {
+  display: flex; align-items: center; gap: var(--s3); margin: var(--s3) var(--s4) 0;
+  padding: var(--s2) var(--s2) var(--s2) var(--s4); white-space: pre-line;
+  border: 1px solid var(--danger-line); border-radius: var(--radius-s); background: var(--danger-soft);
+}
+.banner.info { background: var(--panel-2); border-color: var(--line-strong); }
+.banner .say { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+main { flex: 1; padding: var(--s4); min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.view { flex: 1; display: flex; flex-direction: column; gap: var(--s3); min-height: 0; }
+/* Every tab but Session is a page to read down: one centred column. */
+#view-plan, #view-calendar, #view-progress, #view-materials { flex: none; width: 100%; max-width: var(--column); margin: 0 auto; }
+.panel { background: var(--panel); border-radius: var(--radius); padding: var(--s4); }
+.panel > h3 { margin-bottom: var(--s2); }
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s2); margin-bottom: var(--s2); font-weight: 650;
+}
+.panel-head h2 { font-size: var(--t-body); }
+
+/* In place of a tab: what the page is waiting for (said only if it takes a moment), or what went wrong. */
+.stand-in {
+  margin: auto; padding: var(--s5); display: flex; flex-direction: column; align-items: center; gap: var(--s3);
+  max-width: 520px; text-align: center; color: var(--muted); overflow-wrap: anywhere;
+}
+.stand-in:not(.trouble) p { animation: appear .2s .4s both; }
+.stand-in.trouble { color: var(--ink); }
+@keyframes appear { from { opacity: 0; } }
+
+/* With no subject yet the New subject form is the page. */
+.welcome {
+  width: 100%; max-width: 520px; margin: 0 auto; padding: var(--s5) 0;
+  display: flex; flex-direction: column; gap: var(--s2);
+}
+.welcome .dlg { padding: var(--s4) 0; }
+.welcome :is(.dlg, .dlg-body) { overflow: visible; }
+.welcome :is(.dlg-body, .dlg-body + .row) { margin-inline: 0; padding-inline: 0; }
+.welcome :is(#subjectFormTitle, #newSubjectCancel) { display: none; }
+
+.first-steps { flex: none; width: 100%; max-width: var(--column); margin: 0 auto var(--s3); }
+.first-steps h2 { overflow-wrap: anywhere; }
+.first-steps ol { padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s2); }
+.first-steps li { display: grid; grid-template-columns: 136px 1fr; align-items: center; gap: var(--s1) var(--s3); }
+.first-steps li > b { display: none; }
+.first-steps li.done > b { display: inline; }
+.first-steps li.done > span { display: none; }
+
+/* A dialog too tall for the window keeps its title and its buttons in sight: what is between them (.dlg-body) scrolls. */
+dialog {
+  width: min(520px, 100vw - 16px); max-width: none; padding: 0;
+  max-height: min(760px, 100vh - 32px); max-height: min(760px, 100dvh - 32px);
+  border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--panel); color: var(--ink); box-shadow: 0 18px 50px rgba(0, 0, 0, .5);
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgba(0, 0, 0, .6); }
+/* (relative: what is in it for a screen reader only scrolls with the rest, instead of making the dialog scroll too.) */
+.dlg {
+  position: relative; flex: 1; min-height: 0; overflow: auto; padding: var(--s5);
+  display: flex; flex-direction: column; gap: var(--s3);
+}
+.dlg > :is(h2, h3) { font-size: var(--t-title); overflow-wrap: anywhere; } /* (there can be a name in it) */
+.dlg-body {
+  flex: 1; min-height: 0; overflow: auto; margin: 0 calc(-1 * var(--s5)); padding: var(--s1) var(--s5);
+  display: flex; flex-direction: column; gap: var(--s3);
+}
+.dlg-body > * { flex: none; }
+.dlg-body + .row { margin: 0 calc(-1 * var(--s5)); padding: var(--s3) var(--s5) 0; border-top: 1px solid var(--line); }
+.dlg label { display: flex; flex-direction: column; gap: var(--s1); }
+.dlg fieldset {
+  min-width: 0; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius-s);
+  display: flex; flex-direction: column; gap: var(--s2);
+}
+.dlg legend { padding: 0; }
+.dlg-body > :is(section, details) {
+  display: flex; flex-direction: column; gap: var(--s2); padding-top: var(--s4); border-top: 1px solid var(--line);
+}
+.dlg-body > section:first-child { padding-top: 0; border-top: none; }
+.dlg-body > details > :not(summary) { margin-top: var(--s2); }
+.dlg .group { display: flex; flex-direction: column; gap: var(--s2); }
+
+/* A tick or a choice with what it means beside it. The whole of it can be pressed. */
+.dlg label.pick { flex-direction: row; align-items: flex-start; gap: var(--s2); padding: var(--s1) 0; cursor: pointer; }
+.pick input { flex: none; margin: var(--s1) 0 0; }
+.pick b { font-weight: 600; }
+.pick .muted { font-size: var(--t-small); }
+.pick b + .muted { display: block; }
+.pick + p { padding-left: 21px; } /* how it is now, in line with the words above it */
+/* One of a few: each in a box of its own, the one that is chosen filled in. */
+.dlg .picks { border: none; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.dlg .picks .pick { padding: var(--s2) var(--s3); border: 1px solid var(--line-strong); border-radius: var(--radius-s); }
+.dlg .picks .pick:hover { background: var(--panel-2); }
+.dlg .picks .pick:has(input:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
+.dlg .picks legend { margin-bottom: var(--s1); }
+/* A slider: its name and what it is set to, over the whole width of it. */
+.dlg label.slider { display: grid; grid-template-columns: 1fr auto; gap: var(--s1) var(--s3); }
+.slider span { color: var(--ink-2); }
+.slider input { grid-column: 1 / -1; width: 100%; margin: 0; }
+.dlg label.amount { display: block; } /* a box in the middle of its sentence */
+.dlg .sizes { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2) var(--s5); }
+.dlg .sizes label { flex-direction: row; align-items: baseline; gap: var(--s2); cursor: pointer; }
+.sizes label:nth-child(1) span { font-size: 17px; } /* each in its own size, whichever is chosen (see --t-read) */
+.sizes label:nth-child(2) span { font-size: 20px; }
+.sizes label:nth-child(3) span { font-size: 24px; }
+.dlg .row > select { flex: 1; min-width: 0; }
+/* A button without an edge at the start of a row: its words line up with those above. */
+.dlg > .row > .ghost:first-child, .dlg > .row > input:first-child + .ghost { margin-left: calc(-1 * var(--s3)); }
+.unsaved, .clash {
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--warn-line); border-radius: var(--radius-s); background: var(--warn-soft);
+}
+.unsaved { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); }
+.clash .row { margin-top: var(--s2); flex-wrap: wrap; }
+.copies { padding: 0; list-style: none; }
+.copies li {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s3);
+  padding: var(--s2) 0; border-top: 1px solid var(--line);
+}
+.copies button { flex: none; }
+#copies > button { margin-top: var(--s2); }
+.sums { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s5); margin-bottom: var(--s2); }
+.sums dt { color: var(--muted); font-size: var(--t-small); }
+.sums dd { margin: 0; font-size: var(--t-title); font-weight: 650; font-variant-numeric: tabular-nums; }
+
+/* Short notices at the foot of the page (on a phone under the header, clear of the mic and the text box): they go by
+   themselves, or stay until they are closed. */
+.notices {
+  position: fixed; z-index: 50; left: 0; right: 0; bottom: var(--s4);
+  display: flex; flex-direction: column; align-items: center; gap: var(--s2); pointer-events: none;
+}
+/* In a session the mic and the text box are at the foot, at the right: there they lie over the foot of the whiteboard. */
+@media (min-width: 901px) and (min-height: 561px) {
+  body:has(#view-session[data-stage="during"]:not(.hidden)) > .notices { right: 42.6%; padding: 0 var(--s4); }
+}
+/* Over a dialog they are at the top: its buttons are at the foot. */
+dialog > .notices { top: var(--s2); bottom: auto; }
+.notice {
+  display: flex; align-items: center; gap: var(--s2) var(--s3); max-width: min(560px, 100vw - 16px);
+  padding: var(--s2) var(--s2) var(--s2) var(--s4); border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--panel-2); box-shadow: 0 8px 28px rgba(0, 0, 0, .45); pointer-events: auto;
+}
+.notice.error { border-color: var(--danger-line); background: var(--danger-soft); }
+.notice .say { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+@media (min-width: 1200px) {
+  .topbar { flex-wrap: nowrap; }
+  .brand { position: static; width: auto; height: auto; clip-path: none; margin-right: var(--s2); }
+  .tabs { order: 0; flex: none; margin-left: var(--s2); }
+}
+/* Touch screens. iOS zooms the page into any text box, list or number field whose text is under 16px when it's
+   tapped, and doesn't zoom back out. And a finger needs a bigger target than a mouse pointer. */
+@media (pointer: coarse) {
+  input, select, textarea, input.mini { font-size: 16px; }
+  button, a.button, select, summary, .tab, .chip, .pick, .sizes label { min-height: 40px; }
+  input:not([type="checkbox"], [type="radio"]) { min-height: 40px; }
+  a.button, .tab, .chip { display: inline-flex; align-items: center; }
+  summary { padding: 9px 0; }
+  button.small { min-width: 40px; }
+  button.icon, button.icon.small { width: 40px; height: 40px; }
+  button.link { min-height: 0; min-width: 0; }
+  .pick input, .sizes input { width: 20px; height: 20px; }
+  .pick + p { padding-left: 28px; }
+}
+@media (max-width: 700px) {
+  main { padding: var(--s3) var(--s2); }
+  .topbar { padding: var(--s2); }
+  .topbar button { padding-left: var(--s2); padding-right: var(--s2); }
+  .subject-pick { flex: 1 1 0; } /* as wide as what is beside it leaves room for */
+  /* The session gets a row of its own, under the tabs. */
+  .topbar .chip { order: 2; flex: 1 0 100%; justify-content: center; margin: 0; }
+  .topbar .cost { margin-left: auto; }
+  .dlg { padding: var(--s4); }
+  .dlg-body { margin: 0 calc(-1 * var(--s4)); padding: var(--s1) var(--s4); }
+  .dlg-body + .row { margin: 0 calc(-1 * var(--s4)); padding: var(--s3) var(--s4) 0; }
+  /* A long message gets the whole width, and what can be done about it, besides closing it, goes below. */
+  :is(.notice, .banner):has(button + button) { flex-wrap: wrap; justify-content: flex-end; }
+  :is(.notice, .banner):has(button + button) .say { flex: 1 1 auto; }
+}
+@media (max-width: 900px) {
+  body > .notices { position: relative; inset: auto; flex: none; height: 0; padding-top: var(--s2); }
+  body:has(#view-session[data-stage="during"]:not(.hidden)) > .notices { top: 60px; } /* (clear of Pause and End) */
+}
+@media (max-width: 480px) {
+  .first-steps li {
+    grid-template-columns: 1fr; justify-items: start; padding: var(--s2) 0; border-top: 1px solid var(--line);
+  }
+  .tab { flex: 1 1 auto; justify-content: center; padding: 6px 7px; text-align: center; }
+}
+/* The narrowest: a small phone, or a page enlarged four times. */
+@media (max-width: 359px) {
+  .tab { padding: 6px var(--s1); font-size: var(--t-small); }
+}
+/* A window too short to share (a page enlarged twice or more, a phone on its side, or one with its keyboard open): the whole
+   page scrolls, header and all, and the tab gets the full height of the window. */
+@media (max-height: 560px) {
+  html { height: 100%; overflow: hidden; }
+  body { overflow: auto; }
+  .topbar { flex: none; }
+  main { flex: none; min-height: 100%; overflow: visible; }
+  body > .notices { position: fixed; inset: var(--s2) 0 auto; height: auto; padding: 0; }
+  .dlg-body { flex: none; overflow: visible; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important; scroll-behavior: auto !important;
+  }
+}

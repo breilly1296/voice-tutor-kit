@@ -2,8 +2,9 @@
 
 The clock is the time spent in a session, not counting the time it was paused. It is kept with the session,
 so these check that it reads the same after the session is saved and picked back up, that pausing says
-nothing to the tutor, that the session log gets the session's real length, and that time spent paused
-doesn't come out of the day's study time. Time is moved by changing the clock's own marks, not by waiting.
+nothing to the tutor, that the session log gets the session's real length, without the long gaps in which
+nobody said anything, and that time spent paused doesn't come out of the day's study time. Time is moved by
+changing the clock's own marks, not by waiting.
 
     .venv\\Scripts\\python tests\\clock_test.py
 """
@@ -24,7 +25,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-PORT = 8797
+from ports import free_port
+
+PORT = free_port()
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
@@ -80,8 +83,13 @@ async def messages(req: Request):
 
 
 def run(session, kind, said=""):
+    from tutor.session import close_client
+
     async def collect():
-        return [e async for e in session.turn(kind, said)]
+        try:
+            return [e async for e in session.turn(kind, said)]
+        finally:
+            await close_client()  # (each asyncio.run has a loop of its own, and the connections to Claude go with it)
     return asyncio.run(collect())
 
 
@@ -109,8 +117,8 @@ def main():
     store.import_topics(sid, [{"section": "P1", "module": "M1 Basics", "topic": "Accrued expenses"}])
 
     def events_of(session):
-        lines = store.session_log_path(sid, session.id).read_text(encoding="utf-8").splitlines()
-        return [e for e in map(json.loads, lines) if "event" in e]
+        lines = store.session_log_path(session.subject_id, session.id).read_text(encoding="utf-8").splitlines()
+        return [e for e in [*map(json.loads, lines), *session._entries] if "event" in e]  # (the last ones wait to be written)
 
     # --- 1. The clock runs from the start, stops on Pause and starts again without the time away ----------
     s = TutorSession(sid)
@@ -163,7 +171,9 @@ def main():
     script[:] = [says("Welcome back.")]
     run(s, "message", "I'm back")
     assert not s.clock()["paused"] and near(s.elapsed(), 1200), s.clock()
-    assert not requests_seen[-1]["messages"][-1]["content"].startswith("["), "the tutor is told nothing about the pause"
+    # The tutor is told how long they have been at it, not counting the time away.
+    note, _, said = requests_seen[-1]["messages"][-1]["content"].partition("]\n")
+    assert note.startswith("[App: 20 minutes into the session; it is ") and said == "I'm back", requests_seen[-1]["messages"][-1]
     # The summary is saved at 20 minutes; the session then runs to 35 and is paused when End is pressed.
     script[:] = [([tool("save_session_summary", SUMMARY, "toolu_s")], "tool_use"), says("Saved.")]
     run(s, "message", "save where we are")
@@ -185,13 +195,74 @@ def main():
     assert s.elapsed() == final and near(TutorSession.restore(s.id).elapsed(), final, 0.01), "it doesn't run on after the end"
     # A session that ends without a summary is logged with its length too.
     s = TutorSession(sid)
-    script[:] = [says("Hello."), says("Bye.")]
+    script[:] = [says("Hello."), says("Accruals it is."), says("Bye.")]
     run(s, "start")
+    run(s, "message", "Can we look at accruals")
     s.running_since -= 420
     run(s, "end")
     assert store.load_progress(sid)["log"][0]["minutes"] == 7
+    # One in which the learner said nothing at all ends without a request, and leaves no entry.
+    s, entries = TutorSession(sid), len(store.load_progress(sid)["log"])
+    script[:] = [says("Hello.")]
+    run(s, "start")
+    before = len(requests_seen)
+    run(s, "end")
+    assert s.ended and len(requests_seen) == before and len(store.load_progress(sid)["log"]) == entries
+    assert events_of(s)[-1]["event"] == "end"
 
-    # --- 4. Time spent paused doesn't come out of the day's study time -------------------------------------
+    # --- 4. A quarter of an hour over a problem is time worked; having been away without Pause isn't --------
+    def silence(session, minutes):
+        session.running_since -= minutes * 60
+        session.idle_from -= minutes * 60
+
+    def told(session, words):
+        script[:] = [says("Go on.")]
+        run(session, "message", words)
+        return requests_seen[-1]["messages"][-1]["content"].split("\n")
+
+    quiet = store.create_subject("Quiet Subject")["id"]
+    s = TutorSession(quiet)
+    script[:] = [says("Hello.")]
+    run(s, "start")
+    assert told(s, "A long problem, please") == ["A long problem, please"]
+    silence(s, 17)
+    notes = told(s, "I get 4,200")
+    assert "17 minutes without a word" in notes[0] and notes[1].startswith("[App: 10 minutes into the session") and s.minutes() == 17, notes
+    silence(s, 38)  # they went to have dinner
+    notes = told(s, "I'm back")
+    assert "38 minutes without a word" in notes[0] and notes[1:] == ["I'm back"], f"no time has been worked since: {notes}"
+    assert s.minutes() == 17 and near(s.elapsed(), 55 * 60), "the clock on the page goes on being a clock"
+    s.save()
+    s = TutorSession.restore(s.id)  # (the server was restarted)
+    silence(s, 4)
+    notes = told(s, "Next one")
+    assert notes[0].startswith("[App: 20 minutes into the session") and s.minutes() == 21, notes
+    # Gone again, and then they only come back to end it: neither is that in the log, nor in what the page shows.
+    silence(s, 50)
+    script[:] = [([tool("save_session_summary", SUMMARY, "toolu_g")], "tool_use"), says("Goodbye.")]
+    run(s, "end")
+    assert s.ended and store.load_progress(quiet)["log"][0]["minutes"] == 21, store.load_progress(quiet)["log"][0]
+    assert (s.recap()["minutes"], s.recap()["not_counted"]) == (21, 88) and events_of(s)[-1]["minutes"] == 21, s.recap()
+    # Paused in the middle of a long problem: the pause is no part of the silence, and what comes after it is another one.
+    s = TutorSession(quiet)
+    script[:] = [says("Hello.")]
+    run(s, "start")
+    silence(s, 20)
+    asyncio.run(s.pause())
+    s.stopped_at -= 3600
+    s.idle_from -= 3600
+    asyncio.run(s.carry_on())
+    silence(s, 15)
+    told(s, "I'm back")
+    assert s.minutes() == 35, s.minutes()
+    # A session saved before this was kept has all of its time, as it had.
+    state = s._state()
+    del state["clock"]["said_at"], state["clock"]["not_work"]
+    state["clock"]["running_since"] -= 40 * 60
+    store.save_session_state(quiet, s.id, state)
+    assert TutorSession.restore(s.id).minutes() == 75 and TutorSession.restore(s.id).recap()["not_counted"] == 0
+
+    # --- 5. Time spent paused doesn't come out of the day's study time -------------------------------------
     planned = store.create_subject("Planned Subject")["id"]
     shutil.copy(ROOT / "tests" / "fixtures" / "course.json", P.course_path(planned))
     P.build(planned, (P.study_date() + timedelta(days=45)).isoformat(), 120, 240)
@@ -207,7 +278,7 @@ def main():
     s.stopped_at -= 30 * 60  # as if Pause had been pressed half an hour ago
     asyncio.run(s.carry_on())
     since = datetime.fromisoformat(P.load_plan(planned)["active"]["since"])
-    assert near((since - began).total_seconds(), 30 * 60), (began, since)
+    assert near((since - began).total_seconds(), min(30, worked) * 60), (began, since)  # (from now on, if it began just now)
     assert near(P.active_minutes(P.load_plan(planned), step), max(1, worked - 30), 1)
     # A step that became the current one during the pause is timed from the moment of carrying on.
     now = datetime.now().replace(microsecond=0)
@@ -219,7 +290,7 @@ def main():
     P.skip_time(planned, now, now)  # no time away: nothing changes
     assert datetime.fromisoformat(P.load_plan(planned)["active"]["since"]) == now
 
-    # --- 5. The app's side: the clock comes with the session, Pause answers at once, a reload keeps it -----
+    # --- 6. The app's side: the clock comes with the session, Pause answers at once, a reload keeps it -----
     from fastapi.testclient import TestClient
 
     from tutor import config, server as web
@@ -265,25 +336,28 @@ def main():
                 break
             time.sleep(0.1)
         assert live.ended and near(live.elapsed(), 300), live.elapsed()
-        assert store.load_progress(sid)["log"][0]["minutes"] == 5
+
+        def logged(session_id):  # (by its name: sessions begun within the same second stand in the log in any order)
+            return next((e["minutes"] for e in store.load_progress(sid)["log"] if e["session"] == session_id), None)
+        assert logged(new) == 5
         assert c.post(f"/api/sessions/{new}/pause", json={"paused": True}).status_code == 409
 
         # Left open and running for hours: the clock stops at the last thing the learner did.
         other = c.post("/api/sessions", json={"subject_id": sid}).json()["session_id"]
-        script[:] = [says("Hello.")]
+        script[:] = [says("Hello."), says("Go ahead.")]
         c.post(f"/api/sessions/{other}/turn", json={"kind": "start"})
+        c.post(f"/api/sessions/{other}/turn", json={"kind": "message", "text": "I want to go over accruals"})
         live = web.sessions[other]
         hours = (config.IDLE_CLOSE_HOURS + 1) * 3600
         live.running_since -= hours + 480  # eight minutes of work, then nothing for hours
         live.last_active -= hours
         script[:] = [([tool("save_session_summary", SUMMARY, "toolu_s3")], "tool_use"), says("Closed.")]
         assert c.post(f"/api/sessions/{other}/turn", json={"kind": "message", "text": "hello?"}).status_code == 409
-        for _ in range(100):
-            if live.ended:
+        for _ in range(100):  # (its length in the log is put right a moment after it has ended)
+            if live.ended and logged(other) == 8:
                 break
             time.sleep(0.1)
-        assert live.ended and near(live.elapsed(), 480), live.elapsed()
-        assert store.load_progress(sid)["log"][0]["minutes"] == 8
+        assert live.ended and near(live.elapsed(), 480) and logged(other) == 8, (live.elapsed(), logged(other))
 
     print("Clock tests passed.")
 

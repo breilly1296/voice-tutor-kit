@@ -1,0 +1,17 @@
+{
+  "title": "Bookkeeping Basics",
+  "units": [
+    {
+      "code": "F1",
+      "title": "Cash",
+      "modules": [
+        {
+          "code": "F1-M1",
+          "title": "Petty cash",
+          "video_min": 20,
+          "mcqs": 10
+        }
+      ]
+    }
+  ]
+}

@@ -23,7 +23,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-PORT = 8795
+from ports import free_port
+
+PORT = free_port()
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
@@ -75,8 +77,13 @@ async def messages(req: Request):
 
 
 def run(session, kind, said=""):
+    from tutor.session import close_client
+
     async def collect():
-        return [e async for e in session.turn(kind, said)]
+        try:
+            return [e async for e in session.turn(kind, said)]
+        finally:
+            await close_client()  # (each asyncio.run has a loop of its own, and the connections to Claude go with it)
     return asyncio.run(collect())
 
 
@@ -119,13 +126,13 @@ def main():
     # --- 2. Its session is a conversation: the partner's prompt and tools, no tracker, answer counts or plan --
     s = TutorSession(cid, focus="Francesca")
     names = [t["name"] for t in s.tool_defs]
-    assert names == ["search_materials", "read_pages", "view_page", "show_on_board", "keep_listening", "save_idea",
-                     "save_session_summary"], names
+    assert names == ["search_materials", "read_pages", "view_page", "material_contents", "set_reading_position", "show_on_board",
+                     "keep_listening", "remember", "pause_session", "save_idea", "read_idea", "save_session_summary"], names
     text_ = s.system[0]["text"]
     assert text_.startswith(prompts.DISCUSSION_ROLE) and "two-person book club" in text_
     for absent in ("Demonstrated", "record_progress", "log_answer", "topic tracker", "# How you teach"):
         assert absent not in text_, absent
-    assert "Canto 05 V Francesca.txt" in text_ and "The reader's materials" in text_
+    assert '"Canto 05 V Francesca": 1 page.' in text_ and "The reader's materials" in text_
     assert "What the reader wants to talk about today: Francesca" in text_
     assert "This is your first conversation." in text_ and "The notebook is empty so far." in text_
 
@@ -138,16 +145,20 @@ def main():
 
     # --- 3. An idea is saved quietly, then developed by its id rather than copied ----------------------------
     idea = {"title": "The sympathy trap", "idea": "An essay on why readers side with Francesca.", "form": "essay",
-            "sources": ["Canto V, lines 100-108"], "spark": "She's the only one who gets to tell her own story."}
+            "sources": ["Canto V, lines 100-108"], "say": "",
+            "quotes": ["She's the only one who gets to tell her own story.", "Hell is other people's opinions of you."]}
     script[:] = [([tool("save_idea", idea, "toolu_1")], "tool_use"), says("That's a real question.")]
     out = run(s, "message", "She's the only one who gets to tell her own story")
     ev = next(e for e in out if e.get("type") == "idea")
     assert ev == {"type": "idea", "id": "idea-1", "title": "The sympathy trap", "created": True}, ev
     result = requests_seen[-1]["messages"][-1]["content"][0]
     assert result["type"] == "tool_result" and "idea-1" in json.dumps(result), result
+    # Quotes are the reader's words: one they never said is left out, and the tutor hears so.
+    assert "Left out" in json.dumps(result) and "other people's opinions" in json.dumps(result), result
 
     better = {"id": "idea-1", "title": "The sympathy trap", "idea": "An essay: Dante builds Francesca to be pitied, "
-              "and the pity is the sin.", "sources": ["Canto V, line 142"]}
+              "and the pity is the sin.", "sources": ["Canto V, line 142"], "say": "",
+              "quotes": ["maybe the pity is the point"], "draft": "Maybe the pity is the point."}
     script[:] = [([tool("save_idea", better, "toolu_2")], "tool_use"), says("Sharper.")]
     run(s, "message", "Maybe the pity is the point")
     ideas = store.load_ideas(cid)
@@ -155,7 +166,15 @@ def main():
     i = ideas[0]
     assert i["idea"].endswith("the pity is the sin.") and i["form"] == "essay", i  # form kept when none is given
     assert i["sources"] == ["Canto V, lines 100-108", "Canto V, line 142"], i["sources"]
-    assert i["spark"].startswith("She's the only one") and i["sessions"] == [s.id], i
+    # A second quote joins the first; the text it replaced isn't lost.
+    assert [q["text"] for q in i["quotes"]] == ["She's the only one who gets to tell her own story.",
+                                                "maybe the pity is the point"], i["quotes"]
+    assert i["draft"] == "Maybe the pity is the point." and i["sessions"] == [s.id], i
+    assert "why readers side with Francesca" in json.dumps(i["earlier"]), i
+    script[:] = [([tool("read_idea", {"id": "idea-1"}, "toolu_r")], "tool_use"), says("Here it is.")]
+    run(s, "message", "Read me what we have on that one")
+    whole = json.dumps(requests_seen[-1]["messages"][-1]["content"][0])
+    assert "only one who gets to tell" in whole and "The draft so far" in whole, whole
 
     # An unknown id isn't guessed at: the tutor is told which ideas exist.
     script[:] = [([tool("save_idea", {**better, "id": "idea-9"}, "toolu_3")], "tool_use"), says("Noted.")]
@@ -186,6 +205,20 @@ def main():
     assert "[Canto V]: Talked about Francesca and pity." in t2
     assert "idea-1 · The sympathy trap (essay; Canto V, lines 100-108, Canto V, line 142)" in t2, t2[-800:]
     assert "The reader didn't say what they want to talk about today." in t2
+    # The threads are the last list given, an empty one too; and how far they have read keeps the day they said it.
+    async def close(session, day, **given):
+        kept, store.session_date = store.session_date, lambda *_: day
+        try:
+            r = await session.tools.run("save_session_summary", {"summary": "x", "next_start": "y", **given})
+            assert not r.is_error, r.content
+        finally:
+            store.session_date = kept
+    asyncio.run(close(nxt, "2026-11-02", read_up_to="Canto VII"))
+    assert store.load_progress(cid)["left_off"]["open_items"] == ["Is the pilgrim's faint a judgement?"], "not mentioned: still open"
+    asyncio.run(close(nxt, "2026-11-20", open_items=[]))
+    left = store.load_progress(cid)["left_off"]
+    assert left["open_items"] == [] and (left["read_up_to"], left["read_on"], left["updated"]) == ("Canto VII", "2026-11-02", "2026-11-20"), left
+    assert "They have read up to: Canto VII (as of Nov 2)." in TutorSession(cid).system[0]["text"]
 
     # --- 6. The app: the notebook comes with the subject, exports as Markdown, and an idea can be removed -----
     c = TestClient(app_server.app, base_url="http://127.0.0.1:8765", headers={"X-Requested-With": "XMLHttpRequest"})
@@ -202,7 +235,7 @@ def main():
     assert body.startswith("# Writing ideas: Inferno Club") and "## The sympathy trap" in body, body
     assert "> She's the only one who gets to tell her own story." in body
     assert c.delete(f"/api/subjects/{cid}/ideas/idea-9").status_code == 404
-    assert c.delete(f"/api/subjects/{cid}/ideas/idea-1").json() == {"ok": True}
+    assert c.delete(f"/api/subjects/{cid}/ideas/idea-1").json()["ok"]
     assert store.load_ideas(cid) == [] and "No ideas yet." in store.ideas_markdown(cid)
     # Numbering carries on after the highest id still there, so a removed id isn't handed out twice in a row.
     a, _ = store.save_idea(cid, "One", "First.")
@@ -214,8 +247,12 @@ def main():
     assert not cs.discussion and "record_progress" in [t["name"] for t in cs.tool_defs]
     assert "save_idea" not in [t["name"] for t in cs.tool_defs]
     assert cs.system[0]["text"].startswith(prompts.TUTOR_ROLE) and "# Study materials" in cs.system[0]["text"]
-    script[:] = [says("Hello.")]
+    script[:] = [says("Hello."), says("Go on."), says("Welcome back.")]
     run(cs, "start")
+    assert requests_seen[-1]["messages"][0]["content"].startswith(prompts.FIRST_START_NOTE), "how it works, the first time"
+    store.add_log(course["id"], cs.id, [], "Went over accruals.")
+    run(cs, "message", "Goodbye then")
+    run(TutorSession(course["id"]), "start")
     assert requests_seen[-1]["messages"][0]["content"].startswith(prompts.SESSION_START_NOTE)
 
     print("discussion_test: all checks passed")

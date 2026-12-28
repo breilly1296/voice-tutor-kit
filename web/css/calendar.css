@@ -1,0 +1,90 @@
+/* The Calendar tab: a month of the plan, a square a day, and beside it the day that is picked. */
+.cal-layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 1fr); gap: var(--s3); align-items: start; }
+.cal-layout .panel-head h2 { font-size: var(--t-title); }
+#calEmpty { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s3); }
+/* It says that it is being opened only if that takes a moment. */
+#calEmpty.waiting { background: none; color: var(--muted); animation: appear .2s .4s both; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--s1); }
+.cal-dow { padding: 0 var(--s2); font-size: var(--t-small); color: var(--muted); }
+.cal-cell {
+  display: flex; flex-direction: column; align-items: stretch; gap: var(--s1); min-width: 0; min-height: 108px;
+  padding: var(--s1);
+  border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--field); text-align: left;
+  font-size: var(--t-small); line-height: 1.35;
+}
+/* Not one of the plan's days. A week with none of them in it is only as tall as its dates. */
+.cal-cell.out { min-height: 0; border-color: transparent; background: transparent; }
+.cal-cell.past { border-color: var(--line); background: transparent; }
+.cal-cell.today { border-color: var(--accent-border); }
+.cal-cell[aria-pressed="true"] {
+  background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--ink-2); border-color: var(--ink-2);
+}
+.cal-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s1); padding: 0 var(--s1); }
+.cal-num { font-size: var(--t-body); font-weight: 650; white-space: nowrap; }
+:is(.cal-cell.other, .cal-cell.out) .cal-num { color: var(--muted); font-weight: 400; }
+.cal-cell.today .cal-num { color: var(--accent-text); }
+.cal-time, .cal-sign {
+  margin-left: auto; color: var(--muted); white-space: nowrap; word-spacing: -.1em;
+  font-variant-numeric: tabular-nums;
+}
+.cal-sign + .cal-time { margin-left: 0; }
+.cal-items { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cal-item {
+  display: block; padding: 1px var(--s1); border-radius: var(--s1); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-item.course { background: var(--course-soft); color: var(--course); }
+.cal-item.tutor { background: var(--accent-soft); color: var(--accent-text); }
+.cal-item.exam { background: var(--warn-soft); color: var(--warn); font-weight: 650; }
+.cal-item:is(.done, .talked) { color: var(--muted); }
+.cal-item.done::before { content: "✓ "; }
+.cal-more { padding: 0 var(--s1); color: var(--muted); }
+.cal-key { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); margin-top: var(--s3); }
+.cal-key .cal-item { display: inline-block; max-width: min(240px, 100%); padding: 1px var(--s2); vertical-align: bottom; }
+.cal-day {
+  position: sticky; top: 0; display: flex; flex-direction: column; gap: var(--s3); max-height: calc(100dvh - 90px);
+  overflow: auto;
+}
+.cal-day h2 { font-size: var(--t-read); }
+/* A narrow column: where an item is done goes under what it is. */
+.cal-list .day-line {
+  grid-template: "what time" "where where" / minmax(0, 1fr) auto; gap: var(--s1) var(--s2); padding: var(--s2);
+}
+.cal-list .day-line > .tag { grid-area: where; }
+.cal-list .day-line > .what { grid-area: what; }
+#calPrev, #calNext { font-size: var(--t-title); line-height: 1; }
+
+/* The time goes under the date where there is no room for both side by side. */
+@media (max-width: 1160px) {
+  .cal-time { flex: 1 0 100%; }
+}
+@media (max-width: 900px) {
+  .cal-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 900px), (max-height: 560px) {
+  .cal-day { position: static; max-height: none; }
+}
+/* A phone's squares are too narrow for words: each item is a dot in its colour, and the day that is picked spells them out. */
+@media (max-width: 700px) {
+  .cal-layout .panel { padding: var(--s3) var(--s2); }
+  .cal-grid { gap: 2px; }
+  .cal-dow { padding: 0 2px; }
+  .cal-cell { min-height: 64px; }
+  .cal-head { padding: 0; }
+  .cal-grid .cal-items { flex-flow: row wrap; gap: 3px; }
+  .cal-grid .cal-item { width: 9px; height: 9px; padding: 0; border-radius: 50%; font-size: 0; }
+  .cal-grid .cal-item.course { background: var(--course); }
+  .cal-grid .cal-item.tutor { background: var(--accent-text); }
+  .cal-grid .cal-item.exam { background: var(--warn); border-radius: 2px; }
+  .cal-grid .cal-item.done { border: 2px solid var(--muted); }
+  .cal-grid .cal-item.talked { border: 2px dotted var(--muted); }
+  .cal-grid .cal-item.done::before { content: none; }
+  .cal-more { padding: 0; line-height: 9px; }
+  .cal-more .word { display: none; }
+}
+@media (max-width: 400px) {
+  .cal-grid .cal-cell { padding: var(--s1) 2px; }
+}
+@media (max-width: 380px) {
+  .cal-time { white-space: normal; } /* hours and minutes on a line each */
+}

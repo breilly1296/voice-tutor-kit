@@ -2,7 +2,7 @@
 syllabus into a course map.
 
 Both are single requests outside any tutoring session, and both cost money, so each runs only when the learner
-asks for it (a button on the Materials tab, or a command-line flag) after seeing roughly what it will cost.
+asks for it (a button on the page, or a command-line flag) after seeing roughly what it will cost.
 """
 
 from __future__ import annotations
@@ -11,15 +11,18 @@ import asyncio
 import base64
 import json
 import re
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
-from . import config, cost, ingest, other
-from .materials import pdf_pages
-from .session import client
+from . import config, cost, ingest, store
+from .claude import client
+from .pdf import pdf_pages
+from .text import Unreadable
 
 PAGES_PER_REQUEST = 8           # scanned pages sent in one request
 PARALLEL = 3                    # requests on their way at once
+MAX_UNREAD = 3                  # once this many pages (or groups) can't be read, the rest isn't tried either
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_REPLY_TOKENS = 32_000
 # For the estimate shown before reading. A scanned page costs its picture to take in (at most 1,568 tokens on
@@ -33,15 +36,11 @@ class ReaderError(ValueError):
     """Claude couldn't do what was asked; the message says why, in words for the learner."""
 
 
-ONLY_CLAUDE = ("Only Claude can read a scanned PDF into text, and the tutor is set to run on another provider. "
-               "Change over to Claude under Settings (API keys) to read it, or add a copy of the file that has text.")
-
-
 async def _ask(**params):
     if config.FALLBACKS:
         # If a safety classifier declines the request, the API re-runs it on a fallback model.
         params.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
-    async with client().beta.messages.stream(**params) as stream:
+    async with (await client()).beta.messages.stream(**params) as stream:
         return await stream.get_final_message()
 
 
@@ -52,7 +51,7 @@ def _said(response) -> str:
 def _refused(response, doing: str) -> None:
     if response.stop_reason == "refusal":
         why = getattr(getattr(response, "stop_details", None), "explanation", None)
-        raise ReaderError(f"{other.name()} declined to {doing}" + (f": {why}" if why else "."))
+        raise ReaderError(f"Claude declined to {doing}" + (f": {why}" if why else "."))
 
 
 # ---------------------------------------------------------------------------
@@ -105,12 +104,19 @@ def _span(numbers: list[int]) -> str:
     return f"page {numbers[0]}" if len(numbers) == 1 else f"pages {numbers[0]} to {numbers[-1]}"
 
 
-async def _read_group(path: Path, numbers: list[int], totals: dict) -> dict[int, str]:
-    """Claude's reading of a few consecutive pages. A group that is too much for one request, or whose reply
-    doesn't hold the pages asked for, is read again in two halves."""
-    data = await asyncio.to_thread(pdf_pages, path, numbers)
-    texts = None
-    if len(data) <= MAX_PDF_BYTES:
+async def _read_group(path: Path, numbers: list[int], totals: dict) -> dict[int, str] | None:
+    """Claude's reading of a few consecutive pages, in one request. None if they are too much for one, or if the reply
+    doesn't hold the pages asked for: they are then read in two halves. A page that can't be read even by itself is a
+    ReaderError."""
+    try:
+        data = await asyncio.to_thread(pdf_pages, path, numbers)
+    except Unreadable:
+        data = None
+    if data is None:
+        problem = "couldn't be taken out of the PDF."
+    elif len(data) > MAX_PDF_BYTES:
+        problem = f"is too big to send to Claude ({len(data) // 2**20} MB)."
+    else:
         response = await _ask(
             model=config.READER_MODEL,
             max_tokens=min(config.MAX_TOKENS, MAX_REPLY_TOKENS),
@@ -123,100 +129,95 @@ async def _read_group(path: Path, numbers: list[int], totals: dict) -> dict[int,
         )
         cost.add(totals, response)
         _refused(response, f"read {_span(numbers)}")
-        if response.stop_reason != "max_tokens":
-            texts = split_pages(_said(response), len(numbers))
-    if texts is not None:
-        return dict(zip(numbers, texts))
+        if response.stop_reason != "max_tokens" and (texts := split_pages(_said(response), len(numbers))):
+            return dict(zip(numbers, texts))
+        problem = "came back incomplete from Claude."
     if len(numbers) == 1:
-        raise ReaderError(f"Page {numbers[0]} is too big to send to Claude ({len(data) // 2**20} MB)."
-                          if len(data) > MAX_PDF_BYTES else
-                          f"Claude's reading of page {numbers[0]} came back incomplete.")
-    half = len(numbers) // 2
-    out = await _read_group(path, numbers[:half], totals)
-    out.update(await _read_group(path, numbers[half:], totals))
-    return out
+        raise ReaderError(f"Page {numbers[0]} {problem}")
+    return None
 
 
 async def read_pages(path: Path, numbers: list[int], on_pages: Callable[[dict[int, str], dict], None] | None = None,
                      should_stop: Callable[[], bool] | None = None) -> dict:
     """Have Claude write out these pages (counted from 1) of a scanned PDF.
 
-    on_pages(texts, usage so far) is called, off the event loop and one call at a time, as each group of
-    pages comes back: that is where to keep them, because every page read has been paid for. Returns the
-    usage for everything read (the shape of cost.blank()). If a group fails, the groups already on their way
-    still finish and report, no new ones start, and the failure is raised at the end.
+    on_pages(texts, usage so far) is called, off the event loop and one call at a time, with what each request
+    brings: that is where to keep the pages, because every one of them has been paid for. At the end it is called
+    once more without any, for what the last requests cost. Returns the usage for everything read (the shape of
+    cost.blank()).
+
+    A page that Claude can't read costs that page alone: it is passed over, and why is raised at the end. After any
+    other failure (no connection, no credit) the requests on their way still finish and report, and no new ones start.
     """
     totals = cost.blank()
-    groups = [numbers[i:i + PAGES_PER_REQUEST] for i in range(0, len(numbers), PAGES_PER_REQUEST)]
-    gate, report = asyncio.Semaphore(PARALLEL), asyncio.Lock()
+    waiting = deque(numbers[i:i + PAGES_PER_REQUEST] for i in range(0, len(numbers), PAGES_PER_REQUEST))
+    report = asyncio.Lock()
+    unread: list[ReaderError] = []
     failed = False
 
-    async def one(group: list[int]) -> None:
+    async def work() -> None:
         nonlocal failed
-        async with gate:
-            if failed or (should_stop and should_stop()):
-                return
+        while waiting and not failed and len(unread) < MAX_UNREAD and not (should_stop and should_stop()):
+            group = waiting.popleft()
             try:
                 texts = await _read_group(path, group, totals)
+            except ReaderError as e:
+                unread.append(e)
+                continue
             except BaseException:
                 failed = True
                 raise
-            if on_pages:
+            if texts is None:
+                half = len(group) // 2
+                waiting.extendleft((group[half:], group[:half]))
+            elif on_pages:
                 async with report:
                     await asyncio.to_thread(on_pages, texts, dict(totals))
 
-    results = await asyncio.gather(*(one(g) for g in groups), return_exceptions=True)
-    for r in results:
-        if isinstance(r, BaseException):
-            raise r
+    results = await asyncio.gather(*(work() for _ in range(PARALLEL)), return_exceptions=True)
+    if on_pages:
+        await asyncio.to_thread(on_pages, {}, dict(totals))
+    for e in (*results, *unread):
+        if isinstance(e, BaseException):
+            raise e
     return totals
 
 
-async def read_scan(subject_id: str, path: Path, name: str, count: int, stored_as: Path | None = None,
-                    progress: Callable[[int], None] | None = None, should_stop: Callable[[], bool] | None = None,
-                    after_save: Callable[[], None] | None = None) -> dict | None:
-    """Have Claude read a scanned PDF of `count` pages and save the reading as a material of the subject:
-    what ingest_file does for a file that has text of its own. Returns what ingest_file returns, or None if
-    it was stopped before the last page. (Claude only: the request carries the PDF's pages themselves.)
+async def read_into(subject_id: str, material_id: str, numbers: list[int], progress: Callable[[int], None] | None = None,
+                    should_stop: Callable[[], bool] | None = None) -> None:
+    """Have Claude write out these pages of a material, a PDF, and put them into its record.
 
-    Every page is written down beside the subject's uploads as it comes back, so whatever ends this early
-    (an error, a restart, the learner), the next call for the same file carries on from there and pays only
-    for what is left. progress(pages read so far) is called as they come in. after_save runs once the
-    material is saved; only when it has succeeded are the kept pages let go.
-    """
-    if other.active():
-        raise ReaderError(ONLY_CLAUDE)
-    digest = await asyncio.to_thread(ingest.file_digest, path)
-    done, before = await asyncio.to_thread(ingest.load_partial, subject_id, digest)
-    done = {n: text for n, text in done.items() if 1 <= n <= count}
-    spent = before
+    Each group of pages goes in as it comes back, so whatever ends this early (an error, a restart, the learner), what
+    has been paid for is there to be searched, and isn't read again. progress(pages read so far) is called as they come."""
+    def find() -> Path | None:
+        return store.original_pdf(subject_id, store.material_summary(subject_id, material_id))
+
+    path = await asyncio.to_thread(find)
+    if path is None:
+        raise ReaderError("The app no longer has the PDF these pages are in. Add it again.")
+    read, spent, entered = 0, 0.0, cost.blank()
 
     def keep(texts: dict[int, str], usage: dict) -> None:
-        nonlocal spent
-        done.update(texts)
-        spent = before + usage["cost"]
-        ingest.save_partial(subject_id, digest, done, spent)
+        nonlocal read, spent, entered
+        cost.record("scan", subject_id, material_id, cost.since(entered, usage))  # as it goes: it may be stopped half-way
+        entered = dict(usage)
+        if not texts and usage["cost"] <= spent:
+            return
+        ingest.put_texts(subject_id, material_id, texts, config.READER_MODEL, usage["cost"] - spent)
+        read, spent = read + len(texts), usage["cost"]
         if progress:
-            progress(len(done))
+            progress(read)
 
-    if progress:
-        progress(len(done))
-    await read_pages(path, [n for n in range(1, count + 1) if n not in done], on_pages=keep, should_stop=should_stop)
-    if len(done) < count:
-        return None
-    pages = [done[n] for n in range(1, count + 1)]
-    if not any(p.strip() for p in pages):
-        raise ReaderError(f"{name}: Claude found nothing printed on its pages.")
+    await read_pages(path, numbers, on_pages=keep, should_stop=should_stop)
 
-    def finish() -> dict:
-        info = ingest.save_pages(subject_id, name, pages, stored_as or path, read_by={
-            "model": config.READER_MODEL, "pages": count, **({"cost": round(spent, 2)} if spent >= 0.005 else {})})
-        if after_save:
-            after_save()
-        ingest.drop_partial(subject_id, digest)
-        return info
 
-    return await asyncio.to_thread(finish)
+async def read_scan(subject_id: str, path: Path, name: str, count: int, progress: Callable[[int], None] | None = None) -> dict:
+    """Make a material of a scanned PDF, with its pages read by Claude: what ingest_file does for a file that has text
+    of its own, and returns. count: how many pages the learner has agreed to; no more than that are read."""
+    info = await asyncio.to_thread(ingest.add_scan, subject_id, path, name)
+    pages = (info["pictures"] or [])[:count]
+    await read_into(subject_id, info["id"], pages, progress)
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -354,22 +355,13 @@ async def draft_course(source: str) -> tuple[dict, str, dict]:
     if len(source) > MAX_SOURCE_CHARS:
         raise ReaderError(f"That is too much to draft from (about {len(source):,} characters; the limit is "
                           f"{MAX_SOURCE_CHARS:,}). Paste just the contents page or the list of lessons.")
-    question = f"<source>\n{source}\n</source>\n\nWrite the course map for this course."
-    if other.active():
-        # Another provider: asked in words for what Claude is held to by the request itself.
-        said, response = await other.ask(
-            DRAFT_SYSTEM + "\n\nAnswer with one JSON object and nothing else (no explanation, no code fence), in "
-            "this JSON Schema:\n" + json.dumps(COURSE_SCHEMA), question)
-        found = re.search(r"\{.*\}", said, re.S)  # a fence or a line of introduction around it is no harm
-        response.content = [other.Block(type="text", text=found.group(0) if found else said)]
-    else:
-        response = await _ask(
-            model=config.MODEL,
-            max_tokens=min(config.MAX_TOKENS, MAX_REPLY_TOKENS),
-            system=DRAFT_SYSTEM,
-            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": COURSE_SCHEMA}},
-            messages=[{"role": "user", "content": question}],
-        )
+    response = await _ask(
+        model=config.MODEL,
+        max_tokens=min(config.MAX_TOKENS, MAX_REPLY_TOKENS),
+        system=DRAFT_SYSTEM,
+        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": COURSE_SCHEMA}},
+        messages=[{"role": "user", "content": f"<source>\n{source}\n</source>\n\nWrite the course map for this course."}],
+    )
     totals = cost.blank()
     cost.add(totals, response)
     _refused(response, "draft the course map")
@@ -381,6 +373,6 @@ async def draft_course(source: str) -> tuple[dict, str, dict]:
         if not isinstance(draft, dict):
             raise ValueError("not an object")
     except ValueError:
-        raise ReaderError("The draft didn't come back as a course map. Try again.") from None
+        raise ReaderError("Claude's draft didn't come back as a course map. Try again.") from None
     course = tidy_course(draft)
     return course, gaps(course), totals

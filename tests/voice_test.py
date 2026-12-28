@@ -40,12 +40,14 @@ VOICES = {"voices": [
 
 
 class Body(httpx2.AsyncByteStream):
-    def __init__(self, data: bytes):
-        self.data = data
+    def __init__(self, data: bytes, breaks: Exception | None = None):
+        self.data, self.breaks = data, breaks
 
     async def __aiter__(self):
         for i in range(0, len(self.data), 97):  # in uneven pieces, as a network delivers them
             yield self.data[i:i + 97]
+        if self.breaks:
+            raise self.breaks
 
     async def aclose(self):
         closed.append(True)
@@ -56,8 +58,13 @@ def handler(request: httpx2.Request) -> httpx2.Response:
                   "key": request.headers.get("xi-api-key"),
                   "body": json.loads(request.content) if request.content else {}})
     status, payload = script.pop(0)
-    if isinstance(payload, bytes):
-        return httpx2.Response(status, headers={"content-type": "audio/pcm"}, stream=Body(payload))
+    if isinstance(payload, Exception):
+        raise payload
+    if isinstance(payload, str):
+        return httpx2.Response(status, text=payload)
+    if isinstance(payload, (bytes, Body)):
+        body = Body(payload) if isinstance(payload, bytes) else payload
+        return httpx2.Response(status, headers={"content-type": "audio/pcm"}, stream=body)
     headers = {"retry-after": "7"} if status == 429 else {}
     return httpx2.Response(status, json=payload, headers=headers)
 
@@ -73,7 +80,7 @@ def global_reset():
     voice._client = httpx2.AsyncClient(base_url="https://api.test", headers={"xi-api-key": "xi-test-key"},
                                         transport=httpx2.MockTransport(handler))
     voice._voices = (0.0, [])
-    voice._model = "eleven_v4_turbo"
+    voice._chosen, voice._settings = voice._Refusals(), voice._Refusals()
     voice._minimal_until = 0.0
 
 
@@ -134,18 +141,83 @@ async def main():
     await expect_error(404, "wasn't found", voice_id="../v1/user")
     assert not calls
 
-    # 4. A model the plan can't use: the next attempt, and the rest, use the fallback.
-    reset((403, detail("model_access_denied", "Your plan doesn't include model eleven_v4_turbo")), (200, PIECES[0]))
-    await speak()
-    assert [x["body"]["model_id"] for x in calls] == ["eleven_v4_turbo", "eleven_flash_v2_5"]
-    assert voice.model() == "eleven_flash_v2_5"
+    # 4. A model the plan can't use: the next attempt, and the rest, use the fallback. Later the chosen one is tried again.
+    chosen, fallback, fine = "eleven_v4_turbo", "eleven_flash_v2_5", (200, PIECES[0])
+    denied = (403, detail("model_access_denied", "Your plan doesn't include model eleven_v4_turbo"))
 
-    # 5. Optional settings refused: retried without them, and left out for a while.
-    reset((422, {"detail": [{"msg": "previous_text not allowed"}]}), (200, PIECES[0]), (200, PIECES[0]))
+    def models():
+        used = [x["body"]["model_id"] for x in calls]
+        calls.clear()
+        return used
+
+    reset(denied, fine, fine, denied, fine, fine)
+    await speak()
+    await speak()
+    assert models() == [chosen, fallback, fallback] and voice.model() == fallback
+    voice._chosen.until = 0  # some minutes later
+    assert voice.model() == chosen
+    await speak()
+    await speak()
+    assert models() == [chosen, fallback, fallback] and voice.model() == fallback
+    # One odd sentence is another matter: the fallback speaks that one, and the voice stays as it was for the rest.
+    odd = (400, detail("invalid_text", "This text can't be voiced by the selected model."))
+    reset(odd, fine, fine, odd, fine, odd, fine, fine)
+    for _ in range(5):
+        await speak()
+    assert models() == [chosen, fallback, chosen, chosen, fallback, chosen, fallback, chosen] and voice.model() == chosen
+    # Several in a row, and it isn't the sentences. (After that, one more is enough.)
+    reset(odd, fine, odd, fine, odd, fine, fine, odd, fine, fine, fine, odd, fine, fine)
+    for _ in range(4):
+        await speak()
+    assert models() == [chosen, fallback] * 3 + [fallback] and voice.model() == fallback
+    voice._chosen.until = 0
+    await speak()
+    await speak()
+    assert models() == [chosen, fallback, fallback]
+    voice._chosen.until = 0
+    await speak()  # this time the chosen model takes it: all is as at the beginning
+    await speak()
+    await speak()
+    assert models() == [chosen, chosen, fallback, chosen] and voice.model() == chosen
+    # A sentence neither model can speak says nothing about the model.
+    for _ in range(4):
+        await expect_error(400, "couldn't voice that sentence", odd, odd)
+        assert models() == [chosen, fallback] and voice.model() == chosen and not script
+
+    # 5. Optional settings refused: the sentence is spoken without them; for the others they count until it goes on.
+    plain = {"text": "Hello.", "model_id": chosen}
+    no_settings = (422, {"detail": [{"msg": "previous_text not allowed for this model"}]})
+    reset(no_settings, fine, fine, no_settings, fine, no_settings, fine, no_settings, fine, fine)
+    for _ in range(6):
+        await speak(previous="Before.")
+    assert [x["body"] == plain for x in calls] == [False, True, False, False, True, False, True, False, True, True]
+    assert {x["body"]["model_id"] for x in calls} == {chosen}, "the model isn't what was refused"
+    reset(no_settings, odd, fine)  # both, one after the other
     await speak(previous="Before.")
-    await speak(previous="Before.")
-    assert "voice_settings" in calls[0]["body"]
-    assert calls[1]["body"] == {"text": "Hello.", "model_id": "eleven_v4_turbo"} == calls[2]["body"]
+    assert calls[2]["body"] == {**plain, "model_id": fallback}
+
+    # 5a. The connection kept from the sentence before has been closed since: asked again at once, but only once, and
+    # not after waiting in vain.
+    dropped = (0, httpx2.RemoteProtocolError("Server disconnected without sending a response."))
+    reset(dropped, fine)
+    assert b"".join((await speak())[1]) == PIECES[0] and len(calls) == 2
+    for failures, asked in (([dropped, dropped], 2), ([(0, httpx2.ReadTimeout("silence"))], 1)):
+        reset(*failures)
+        try:
+            await speak()
+            raise AssertionError("this should have failed")
+        except httpx2.HTTPError:
+            assert len(calls) == asked
+    assert voice.http().timeout.read <= 15, "a sentence that got stuck holds up all that follow"
+
+    # 5b. A sentence that breaks off: what has come is handed on, and the log says so.
+    said = []
+    voice.log.warning, real = said.append, voice.log.warning
+    reset((200, Body(b"".join(PIECES), breaks=httpx2.ReadError("connection reset"))))
+    rate, pieces = await speak()
+    voice.log.warning = real
+    assert b"".join(pieces) == b"".join(PIECES) and closed and "broke off after 0.0 seconds (ReadError)" in said[0], said
+    assert [voice._seconds(x) for x in ("7", "1.2", "", "soon", "-3", "Wed, 21 Oct 2015 07:28:00 GMT")] == [7, 2, 0, 0, 0, 0]
 
     # 6. The voice list: valid IDs only, sorted by name, described from the labels, kept for a while.
     reset((200, VOICES))
@@ -155,6 +227,19 @@ async def main():
     assert voices[0]["description"] == "Clear and engaging"
     assert calls[0]["path"] == "/v2/voices" and calls[0]["method"] == "GET"
     assert await voice.list_voices() == voices and len(calls) == 1, "the list is kept, not fetched each time"
+    voice._voices = (0.0, voices)  # long after, with ElevenLabs down: the list from before still does
+    script[:] = [(503, {"detail": "down"}), (200, "<html>maintenance</html>"), (0, httpx2.ConnectError("offline"))]
+    for _ in range(3):
+        assert await voice.list_voices() == voices
+    for answer in ("<html>maintenance</html>", ["not", "voices"]):
+        reset((200, answer))
+        try:
+            await voice.list_voices()
+            raise AssertionError("this should have failed")
+        except voice.VoiceError as e:
+            assert "couldn't be read" in e.message
+    reset((200, {"voices": [{"voice_id": "voice_c", "name": 7, "labels": {"accent": None, "age": 30}}, {"voice_id": None}]}))
+    assert await voice.list_voices() == [{"id": "voice_c", "name": "7", "description": "30"}]
     assert voice.default_voice(voices) == "voice_b"  # ELEVENLABS_VOICE
     assert voice.default_voice([{"id": "z"}]) == "z" and voice.default_voice([]) == ""
 

@@ -1,0 +1,311 @@
+/* The Materials tab: the list of files, and the reader. */
+
+/* --- The head of the list: its name, the search, the one main button; under them what there is. --- */
+#library { display: flex; flex-direction: column; gap: var(--s3); }
+/* (A list that grows past the window doesn't push the page aside.) */
+main:has(#view-materials:not(.hidden, .reading)) { scrollbar-gutter: stable; }
+.lib-head { display: grid; grid-template-columns: 1fr minmax(160px, 380px) auto; align-items: center; gap: var(--s2) var(--s3); }
+#libSum { grid-column: 1 / -1; }
+#libSum:empty { display: none; }
+.lib-wait { padding: var(--s5); text-align: center; }
+.lib-wait button { margin-top: var(--s3); }
+.lib-wait .late { animation: appear .2s .4s both; }
+#libHint { padding: 0 var(--s4); }
+
+/* One of a few ways to see the same thing. The one it is now is filled in. */
+.switch { display: inline-flex; flex: none; border: 1px solid var(--edge); border-radius: var(--radius-s); }
+.switch button { border: none; border-radius: 7px; padding: var(--s1) var(--s3); font-size: var(--t-small); font-weight: 400; }
+.switch button[aria-pressed="true"] { background: var(--line-strong); font-weight: 600; }
+
+/* --- Rows --- */
+.rows { padding: 0; list-style: none; }
+.rows > li { border-top: 1px solid var(--line); }
+.rows > li:first-child { border-top: none; }
+/* What a row says of how the file stands, and what can be done about it, one beside the other as long as there is room. */
+.work { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); min-width: 0; }
+.work .say { flex: 0 1 auto; min-width: 0; color: var(--ink-2); font-size: var(--t-small); overflow-wrap: anywhere; }
+.work .say:empty { display: none; }
+.work.bad .say { color: var(--danger); }
+.work .acts, .r-note .acts { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.work .acts:empty { display: none; }
+.acts a.button { display: inline-flex; align-items: center; }
+a.button.small { padding: 3px var(--s2); font-size: var(--t-small); }
+.pass { display: flex; gap: var(--s2); }
+.pass input { width: 180px; padding: 3px var(--s2); }
+progress {
+  flex: 1 1 120px; max-width: 280px; height: 6px; border: none; border-radius: 3px; overflow: hidden;
+  appearance: none; background: var(--line-strong); color: var(--accent-text);
+}
+progress::-webkit-progress-bar { background: var(--line-strong); }
+progress::-webkit-progress-value { background: var(--accent-text); transition: width .3s; }
+progress::-moz-progress-bar { background: var(--accent-text); }
+
+.arriving { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); align-items: center; gap: var(--s1) var(--s5); padding: var(--s2) 0; }
+.c-name { overflow-wrap: anywhere; font-weight: 600; }
+
+/* A file: one line, with the columns in line from row to row. All of it opens the file. */
+.files { margin: 0 calc(-1 * var(--s2)); }
+.file {
+  position: relative; display: grid; align-items: center; gap: var(--s1) var(--s5); padding: var(--s2);
+  grid-template-columns: minmax(0, 1fr) 164px 72px 128px 112px 28px;
+}
+.file:hover { background: var(--panel-2); }
+.file:hover, .file:hover + .file { border-color: transparent; }
+.f-name { color: var(--ink); font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+.f-name::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius-s); }
+.f-name:focus-visible { outline: none; }
+.f-name:focus-visible::after { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+.f-facts { display: contents; color: var(--muted); font-size: var(--t-small); }
+.f-what { display: flex; flex-wrap: wrap; gap: 0 var(--s1); }
+.f-pages { text-align: right; font-variant-numeric: tabular-nums; }
+.f-health.wanting { color: var(--warn); }
+.f-what .link { position: relative; font-size: inherit; color: var(--ink-2); }
+.file > button.f-more, .file .work :is(button, a, input) { position: relative; }
+.file .work { grid-column: 1 / -1; padding-bottom: var(--s1); }
+.file.broken { grid-template-columns: 1fr; }
+.file.broken > :is(.f-facts, .f-more) { display: none; }
+.file.fresh { animation: fresh 2.4s ease-out; }
+@keyframes fresh { from { background: var(--accent-soft); } 60% { background: var(--accent-soft); } }
+
+#binBox summary { width: fit-content; padding: var(--s1) var(--s4); color: var(--muted); }
+#binBox summary:hover { color: var(--ink); }
+#binList { padding: 0 var(--s4); }
+.binned { padding: var(--s2) 0; }
+
+/* --- Nothing in it yet --- */
+.lib-empty {
+  display: flex; flex-direction: column; align-items: center; gap: var(--s3); padding: calc(2 * var(--s5)) var(--s4);
+  border: 1px dashed var(--line-strong); border-radius: var(--radius); text-align: center;
+}
+.lib-empty h3 { font-size: var(--t-title); }
+.lib-empty > p { max-width: 520px; text-wrap: balance; }
+.lib-empty > .primary { padding: var(--s3) var(--s5); }
+#emptyUses {
+  width: 100%; max-width: 760px; margin-top: var(--s4); padding: 0; list-style: none; text-align: left;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s4);
+}
+#emptyUses li { display: flex; flex-direction: column; gap: var(--s1); }
+#emptyUses .muted { font-size: var(--t-small); }
+
+/* Files held over the page: all of it takes them. */
+.drop-here {
+  position: fixed; z-index: 45; inset: var(--s2); display: grid; place-items: center; pointer-events: none;
+  border: 2px dashed var(--accent-text); border-radius: var(--radius); background: rgba(18, 19, 21, .88);
+}
+.drop-here p { font-size: var(--t-title); font-weight: 650; }
+
+/* --- What a search finds --- */
+#foundSaid:not(:empty) { display: flex; flex-direction: column; gap: var(--s1); margin-bottom: var(--s3); color: var(--ink-2); }
+.found-file { margin-top: var(--s4); }
+.found-file h4 { font-size: var(--t-body); font-weight: 650; }
+.found-file > button { margin-top: var(--s2); }
+#foundClose { font-weight: 400; }
+.hit { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); padding: var(--s2); margin: 0 calc(-1 * var(--s2)); }
+.hit:hover { background: var(--panel-2); }
+.hit > a::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius-s); }
+.hit > a:focus-visible { outline: none; }
+.hit > a:focus-visible::after { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+.hit > .muted { font-size: var(--t-small); }
+.h-text { flex: 1 0 100%; padding-right: max(0px, 100% - 88ch); color: var(--ink-2); overflow-wrap: anywhere; }
+.h-text button { position: relative; margin-left: var(--s1); }
+#view-materials mark { border-radius: 2px; background: #5c4b12; color: inherit; }
+#view-materials mark.on { background: var(--warn); color: #1a1503; }
+
+/* --- The reader: the whole tab, a bar above and below, and between them the contents, the text and the page as printed --- */
+#view-materials.reading { flex: 1; min-height: 0; max-width: 1680px; }
+/* Notices are at the foot of the page: here above the reader's own buttons. */
+@media (min-width: 701px) and (min-height: 561px) {
+  body:has(#view-materials.reading:not(.hidden)) > .notices { bottom: 72px; }
+}
+.reader { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: var(--radius); background: var(--panel); overflow: clip; }
+/* The page's place in the file is in the middle and stays there, whatever comes and goes on either side of it. */
+.r-bar { display: flex; align-items: center; gap: var(--s2) var(--s3); padding: var(--s2) var(--s3); border-bottom: 1px solid var(--line); }
+.r-back { display: inline-flex; align-items: center; gap: var(--s1); padding-left: var(--s1); }
+.r-name { flex: 1 1 0; min-width: 0; }
+.r-name h2 { font-size: var(--t-body); }
+.r-name :is(h2, p) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-name p:empty { display: none; }
+.r-more { order: 9; }
+.r-find { flex: 1 1 0; min-width: 0; }
+.r-pager, .r-find { display: flex; align-items: center; gap: var(--s1); }
+.r-pager { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.r-pager input { width: 52px; padding: var(--s1); text-align: center; color: var(--ink); }
+.r-pager #printedPart { margin-left: var(--s2); }
+.r-find input { flex: 0 1 220px; min-width: 100px; padding: var(--s1) var(--s2); }
+.r-find span { margin-left: var(--s1); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.r-find span:empty { display: none; }
+.r-find .icon { width: 28px; height: 28px; }
+#findOpen { display: none; }
+#reader [aria-disabled="true"] { opacity: .5; cursor: default; }
+.r-none { padding: var(--s2) var(--s4); border-bottom: 1px solid var(--line); background: var(--panel-2); font-size: var(--t-small); }
+.r-none button { font-size: inherit; }
+
+.r-body { position: relative; flex: 1; min-height: 0; display: flex; }
+.r-outline { display: none; flex: 0 0 272px; padding: var(--s3) var(--s2) var(--s4); border-right: 1px solid var(--line); overflow: auto; }
+.with-contents .r-outline { display: block; }
+.r-outline h3 { padding: 0 var(--s2) var(--s2); }
+.r-outline ul { padding: 0; list-style: none; }
+.r-outline li { position: relative; padding-left: calc(var(--level) * 14px + 20px); }
+.r-outline a {
+  display: flex; gap: var(--s2); padding: 5px var(--s2); border-radius: var(--radius-s); color: var(--ink-2); font-size: var(--t-small);
+  line-height: 1.35; text-decoration: none; overflow-wrap: anywhere;
+}
+.r-outline a:hover { background: var(--panel-2); color: var(--ink); }
+.r-outline a[aria-current] { background: var(--accent-soft); color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 var(--accent-text); }
+.r-num { flex: none; margin-left: auto; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.r-outline .r-fold { position: absolute; top: 2px; left: calc(var(--level) * 14px - 2px); width: 24px; height: 24px; min-width: 0; min-height: 0; padding: 0; display: grid; place-items: center; }
+.r-fold svg { transition: transform .15s; }
+.r-fold[aria-expanded="true"] svg { transform: rotate(90deg); }
+.r-outline > .muted { padding: 0 var(--s2); }
+.r-outline .r-fix { margin: var(--s4) var(--s2) 0; }
+.r-outline:has(.r-draft) { flex-basis: 380px; padding-top: 0; }
+.r-outline:has(.r-draft) h3 { padding-top: var(--s3); }
+.r-draft-acts { position: sticky; z-index: 1; top: 0; display: flex; flex-wrap: wrap; gap: var(--s2); padding: var(--s2); background: var(--panel); }
+.r-outline .r-draft li { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s2) var(--s2) var(--s2) calc(var(--level) * 14px + 8px); border-top: 1px solid var(--line); }
+.r-draft :is(input, select) { width: 100%; min-width: 0; padding: var(--s1) var(--s2); font-size: var(--t-small); }
+.r-draft .row > * { flex: none; }
+.r-draft .row select { flex: 1 1 0; }
+.r-draft label { display: flex; align-items: center; gap: var(--s1); font-size: var(--t-small); color: var(--muted); }
+.r-draft label input { width: 52px; }
+.r-outline form > button { margin: var(--s3) var(--s2) 0; }
+
+.r-text { flex: 1 1 0; min-width: 0; padding: var(--s5) var(--s5) calc(2 * var(--s5)); overflow: auto; font-size: var(--t-read); line-height: 1.6; }
+.r-text:focus-visible { outline-offset: -2px; }
+/* (A "ch" is a figure's width, and most letters are narrower: this makes lines of at most 68 characters.) */
+.r-text .r-note { max-width: 53ch; margin: 0 auto; }
+.r-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 53ch) minmax(0, 1fr); }
+.r-page > * { grid-column: 2; }
+.r-page > * + * { margin-top: .75em; }
+.r-page > :is(h3, h4) { margin-top: 1.4em; font-size: 1.12em; line-height: 1.3; }
+.r-page > h4 { font-size: 1em; }
+.r-page > :first-child { margin-top: 0; }
+.r-page { overflow-wrap: break-word; }
+.r-page .lines { white-space: pre-wrap; }
+.r-page .r-folio { font-size: var(--t-small); color: var(--muted); }
+.r-page .item { padding-inline-start: calc((var(--in) + 1) * 1.4em); text-indent: -1.4em; }
+.r-page .item + .item { margin-top: .35em; }
+/* A shadow at the edge says that there is more of a table on that side: the first two lie over it at the table's ends. */
+.r-page > .r-wide { grid-column: 1 / -1; justify-self: center; min-width: min(53ch, 100%); max-width: min(120ch, 100%); }
+.r-wide {
+  overflow-x: auto;
+  background: linear-gradient(to right, var(--panel) 50%, transparent) left / 32px 100% no-repeat local,
+    linear-gradient(to left, var(--panel) 50%, transparent) right / 32px 100% no-repeat local,
+    linear-gradient(to right, rgba(0, 0, 0, .5), transparent) left / 14px 100% no-repeat scroll,
+    linear-gradient(to left, rgba(0, 0, 0, .5), transparent) right / 14px 100% no-repeat scroll;
+}
+.r-wide pre { width: max-content; margin: 0; font: .88em/1.6 Consolas, ui-monospace, monospace; white-space: pre; }
+.r-wide table { border-collapse: collapse; font-size: .92em; line-height: 1.4; }
+.r-wide :is(th, td) {
+  padding-block: var(--s1); padding-inline: 0 var(--s3); border-bottom: 1px solid var(--grid); text-align: start; vertical-align: top;
+}
+.r-wide td:first-child { padding-left: calc(var(--in, 0) * 1.2em); }
+.r-wide .long { min-width: 24ch; } /* (or it is one word a line where the other columns take all the room) */
+.r-wide th { border-bottom-color: var(--rule); font-weight: 600; }
+.r-wide thead th { vertical-align: bottom; }
+.r-wide .num { text-align: right; font-variant-numeric: tabular-nums; }
+.r-wide td.num { white-space: nowrap; }
+.r-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); line-height: 1.45; }
+.r-note > * { font-size: var(--t-body); }
+.r-text .r-note { margin-bottom: var(--s4); padding: var(--s3) var(--s4); border-radius: var(--radius-s); background: var(--panel-2); }
+.r-text .r-note.quiet { padding: 0; background: none; color: var(--muted); }
+
+.r-print { position: relative; flex: 1 1 0; min-width: 0; border-left: 1px solid var(--line); }
+.r-print iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: none; }
+.r-print iframe.loading { opacity: 0; pointer-events: none; } /* (not hidden: then nothing is painted in it) */
+/* The page before is still there: it fades if the one asked for is long in coming. */
+.r-print.turning > * { opacity: .3; transition: opacity .2s .8s; }
+.r-print .r-note { padding: var(--s5); }
+.reader[data-view="text"] .r-print, .reader[data-view="print"] .r-text { display: none; }
+.reader[data-view="print"] .r-print { border-left: none; }
+/* A file that isn't there any more, or didn't come. */
+.reader.gone :is(.r-foot, .r-pager, .r-find, .r-contents, .switch, .r-more, #findOpen, .r-print, .r-outline) { display: none; }
+.reader.gone .r-text { display: block; }
+.reader.opening :is(.r-foot, .r-pager, .r-find, .switch) { visibility: hidden; }
+/* Of one page there is nothing to turn. */
+.reader.one :is(.r-pager, [data-turn]) { display: none; }
+
+.r-foot { display: flex; align-items: center; justify-content: center; gap: var(--s2); padding: var(--s2) var(--s3); border-top: 1px solid var(--line); }
+.r-foot [data-turn] { display: inline-flex; align-items: center; gap: var(--s1); min-width: 108px; color: var(--ink-2); }
+.r-foot [data-turn="-1"] { margin-right: auto; }
+.r-foot [data-turn="1"] { justify-content: flex-end; margin-left: auto; }
+
+#askQuote {
+  max-height: 140px; margin: 0; padding: var(--s1) 0 var(--s1) var(--s3); overflow: auto;
+  border-left: 3px solid var(--line-strong); color: var(--ink-2);
+}
+
+@media (pointer: coarse) {
+  .file, .hit { padding-block: var(--s3); }
+  .f-what .link { min-height: 0; padding: var(--s2) 0; margin: calc(-1 * var(--s2)) 0; }
+  .r-outline a { padding-block: 12px; }
+  .r-outline .r-fold { top: 5px; width: 32px; height: 32px; left: calc(var(--level) * 14px - 8px); }
+  .r-outline li { padding-left: calc(var(--level) * 14px + 26px); }
+  .switch button { min-height: 40px; }
+  .r-find .icon { width: 40px; height: 40px; }
+}
+@media (max-width: 1240px) {
+  .r-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; }
+  .r-pager, .r-find { grid-row: 2; }
+  .r-pager { grid-column: 1 / 3; }
+  .r-find { grid-column: 3 / -1; justify-content: flex-end; }
+}
+@media (max-width: 1099px) {
+  #readerViews [data-view="both"] { display: none; }
+}
+/* No room beside the text: the contents lie over it while a page is picked from them. */
+@media (max-width: 800px) {
+  .r-outline { position: absolute; z-index: 5; inset: 0; border-right: none; background: var(--panel); }
+}
+@media (max-width: 700px) {
+  .lib-head { grid-template-columns: 1fr auto; }
+  .lib-head #libSearch { grid-column: 1 / -1; grid-row: 2; justify-self: stretch; }
+  .arriving { grid-template-columns: minmax(0, 1fr); padding: var(--s3) 0; }
+  /* Two lines: the name; then all there is to say of it. */
+  .file { display: flex; flex-wrap: wrap; gap: 2px 0; padding-right: 48px; }
+  .f-name { flex: 1 0 100%; }
+  /* There is a dot before each of them. The first one of a line is outside of the box, and so not to be seen. */
+  .f-facts { flex: 1 0 calc(100% + 16px); display: flex; flex-wrap: wrap; margin-right: -16px; overflow: hidden; }
+  .f-facts > * { position: relative; left: -16px; }
+  .f-facts > ::before { content: "·"; display: inline-block; width: 16px; color: var(--muted); text-align: center; }
+  .f-facts > :empty { display: none; }
+  .f-what { gap: 0; }
+  .f-what .link { display: none; } /* the menu has it, and more room to press */
+  .file > button.f-more { position: absolute; top: var(--s2); right: 2px; }
+  .file .work { flex: 1 0 calc(100% + 40px); margin-right: -40px; padding-top: var(--s1); }
+  .work .say { flex: 1 1 100%; }
+  .arriving .work button, .arriving .work a.button, .file .work button, .file .work a.button { min-height: 44px; padding-inline: var(--s3); }
+  progress { flex-basis: 100%; max-width: none; }
+  .lib-empty { padding: var(--s5) var(--s4); }
+  #libHint { padding: 0 var(--s2); }
+
+  .reader { margin: calc(-1 * var(--s3)) calc(-1 * var(--s2)); border-radius: 0; }
+  .r-bar { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); padding: var(--s1) var(--s2); }
+  .r-back { width: 40px; justify-content: center; padding: 0; }
+  .r-back span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .r-name { flex: 1 1 calc(100% - 104px); order: 0; }
+  .r-more { order: 0; }
+  .r-contents { order: 1; }
+  .r-pager { order: 2; flex: 1 1 auto; justify-content: center; }
+  .r-pager .icon, .r-pager #printedPart { display: none; } /* the buttons are at the foot */
+  #readerViews { order: 3; border: none; }
+  #readerViews button { padding: 0 var(--s3); border: 1px solid var(--edge); border-radius: var(--radius-s); font-size: var(--t-body); min-height: 40px; }
+  #readerViews button[aria-pressed="true"] { display: none; } /* it says where to go, not where they are */
+  #findOpen { display: inline-grid; order: 4; }
+  .r-find { display: none; order: 5; flex: 1 0 100%; padding: var(--s1) 0; }
+  .find-open .r-find { display: flex; }
+  .r-find input { flex: 1; width: auto; }
+  .r-text { padding: var(--s4) var(--s4) var(--s5); }
+  .r-foot { padding: var(--s2); }
+  .r-foot button { min-height: 44px; }
+  .r-foot [data-turn] { min-width: 44px; justify-content: center; margin: 0; }
+  .r-foot [data-turn] span, .r-foot .r-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .r-foot .primary { flex: 1; }
+}
+/* A window too short to share: the page scrolls as a whole (see base.css), and the reader is as long as its text. */
+@media (max-height: 560px) {
+  #view-materials.reading { flex: none; }
+  .r-body { overflow: visible; }
+  .r-text { overflow: visible; }
+  .r-print { min-height: 90vh; }
+  .r-outline { max-height: 100vh; }
+}

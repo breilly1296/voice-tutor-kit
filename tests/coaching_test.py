@@ -117,7 +117,10 @@ async def main():
         r = await ctx.run("log_answer", {"set": "U1-M1-mcq", "question": q, "correct": ok})
         assert not r.is_error, r.content
     assert "2 of 3 right" in r.content and "missed: MCQ-2" in r.content, r.content
-    assert r.events == [{"type": "tally", "set": "U1-M1-mcq", "correct": 2, "total": 3}], r.events
+    assert r.events == [{"type": "tally", "correct": 2, "total": 3}], r.events
+    r = await ctx.run("log_answer", {"set": "Rent for March", "question": "The entry", "correct": False})
+    assert "0 of 1 right" in r.content, r.content
+    assert r.events == [{"type": "tally", "correct": 2, "total": 4}], "one problem with a set of its own, and what they see starts again"
     r = await ctx.run("log_answer", {"set": "U1-M1-mcq", "question": "mcq-1", "correct": False})
     assert r.is_error and "Already logged" in r.content, "a first attempt counts once"
     r = await ctx.run("log_answer", {"set": "U1-M1-mcq", "question": "MCQ-2", "correct": True, "replace": True})
@@ -126,13 +129,17 @@ async def main():
     r = await ctx.run("log_answer", {"set": " ", "question": "MCQ-5", "correct": True})
     assert r.is_error
 
-    # Ticking the set off without a score uses the count, and says how much of the set it covers.
+    # Recording the set without a score uses the count. Four of its twenty questions are a part of it.
     r = await ctx.run("complete_plan_task", {"task_id": "U1-M1-mcq", "note": "Weak on payables."})
-    assert not r.is_error, r.content
-    assert "3 of 4 right" in r.content and "4 of its 20 questions logged" in r.content, r.content
+    assert not r.is_error and "3 of 4 right" in r.content and "4 of its 20 questions logged" in r.content, r.content
+    assert "A part of U1-M1 Accruals MCQs, first attempt is ticked off; the rest (32m)" in r.content, r.content
     t = P._find(P.load_plan(sid), "U1-M1-mcq")
-    assert t["result"] == {"correct": 3, "total": 4} and t["done"], t["result"]
-    assert t["note"].startswith("Weak on payables.; Counted live: 3/4 of 20 questions; missed MCQ-4"), t["note"]
+    assert t["result"] == {"correct": 3, "total": 4} and not t["done"] and t["done_min"] == 8, t
+    assert t["note"] == "Weak on payables." and t["scores"][0]["missed"] == ["MCQ-4"], t
+    # The others they did on their own, and don't know the score: called again, that closes it.
+    r = await ctx.run("complete_plan_task", {"task_id": "U1-M1-mcq"})
+    t = P._find(P.load_plan(sid), "U1-M1-mcq")
+    assert not r.is_error and t["done"] and t["result"] == {"correct": 3, "total": 4}, (r.content, t)
     # A score given outright is used as given; an estimate is kept marked as one, and the tutor is told so.
     r = await ctx.run("complete_plan_task", {"task_id": "U1-M2-mcq", "correct": 15, "total": 20, "estimated": True})
     assert not r.is_error, r.content
@@ -163,8 +170,8 @@ async def main():
     # --- The tutor is told how to use all this ------------------------------------------------------------------
     text = build_system(store.get_subject(sid), store.load_progress(sid), [], "",
                         plan_text=P.prompt_block(P.load_plan(sid), today))[0]["text"]
-    for needle in ("call keep_listening and say nothing", "never by a letter alone", "log_answer keeps a silent count",
-                   "with answered, not choices", "ask about holidays", "check you heard it right",
+    for needle in ("call keep_listening and nothing else", "never by a letter", "log_answer for each question of a set",
+                   'that is outcome "covered"', "ask about holidays", "check that you heard it right",
                    "Two dates answer different questions"):
         assert needle in text, needle
     print("Coaching tests passed.")

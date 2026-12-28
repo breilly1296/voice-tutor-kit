@@ -26,7 +26,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
-PORT = 8796
+from ports import free_port
+
+PORT = free_port()
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
     ANTHROPIC_API_KEY="test-key",
@@ -96,7 +98,12 @@ async def messages(req: Request):
 
 
 async def collect(session, kind, text_="", **kw):
-    return [e async for e in session.turn(kind, text_, **kw)]
+    from tutor.session import close_client
+
+    try:
+        return [e async for e in session.turn(kind, text_, **kw)]
+    finally:
+        await close_client()  # (each asyncio.run has a loop of its own, and the connections to Claude go with it)
 
 
 def main():
@@ -178,7 +185,7 @@ def main():
 
     # The live count of first attempts goes with the session's saved state.
     r = asyncio.run(session.tools.run("log_answer", {"set": "U1-M1-mcq", "question": "MCQ-1", "correct": True}))
-    assert not r.is_error and r.events == [{"type": "tally", "set": "U1-M1-mcq", "correct": 1, "total": 1}], r
+    assert not r.is_error and r.events == [{"type": "tally", "correct": 1, "total": 1}], r
     session.save()
     restored = TutorSession.restore(session.id)
     assert restored.tools.tally == {"U1-M1-mcq": [{"question": "MCQ-1", "correct": True}]}, restored.tools.tally

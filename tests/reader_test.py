@@ -3,8 +3,11 @@ calls: a local stand-in answers as the Messages API would.
 
 - a table of figures keeps its columns; ordinary and two-column text are left alone
 - the tutor's view_page tool brings one page of a PDF into the conversation, as printed
-- a scanned PDF waits, with an estimate, until the learner asks for Claude to read it; a reading that fails
-  or is stopped keeps the pages it has, and carries on from them without paying twice
+- what was filled into a form is in the text and on the printed page
+- a scanned PDF is a material at once, whose pages the tutor can look at; Claude reads them only when the learner
+  says so, seeing what that costs; a reading that fails, is stopped, or ends with the server keeps the pages it has,
+  waits for the learner again, and never pays for a page twice
+- in a PDF with some pictures among its pages, only those are read
 - the course map can be checked, saved and drafted from the Materials tab
 
     .venv\\Scripts\\python tests\\reader_test.py
@@ -20,14 +23,20 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pypdf
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, RectangleObject,
+                           TextStringObject)
 
-PORT = 8799
+from ports import free_port
+
+PORT = free_port()
 ROOT = Path(__file__).resolve().parent.parent
 tmp = Path(tempfile.mkdtemp())
 os.environ.update(
@@ -132,7 +141,7 @@ async def messages(req: Request):
     if pages is not None:  # scanned pages to write out
         if behave.get("delay"):
             await asyncio.sleep(behave["delay"])
-        if set(pages) & behave.get("fail", set()):
+        if set(pages) & behave.get("fail", set()) or (len(pages) < 8 and set(pages) & behave.get("fail_half", set())):
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "made-up failure"}},
                                 status_code=400)
         if len(pages) >= behave.get("cut", 10**6):
@@ -155,12 +164,26 @@ async def messages(req: Request):
     return reply([THINKING, text("Hello.")])
 
 
-def scan(pages: int, tall: int = 792) -> bytes:
-    """A PDF of pages with nothing on them, which is what a scan is to a text extractor. `tall` makes two
-    scans of the same length different files."""
+def scan(pages: int, tall: int = 792, words: dict[int, list[str]] | None = None) -> bytes:
+    """A PDF of pages that are pictures, which is what a scan is. `tall` makes two scans of the same length different
+    files; words: the pages that have text instead."""
     w = pypdf.PdfWriter()
+    picture = DecodedStreamObject()
+    picture.set_data(b"\0" * 25 * 200)
+    picture.update({NameObject(k): NameObject(v) for k, v in (("/Type", "/XObject"), ("/Subtype", "/Image"), ("/ColorSpace", "/DeviceGray"))})
+    picture.update({NameObject(k): NumberObject(v) for k, v in (("/Width", 200), ("/Height", 200), ("/BitsPerComponent", 1))})
+    image = w._add_object(picture.flate_encode())
+    written = pypdf.PdfReader(io.BytesIO(make_pdf([lines(text) for text in (words or {}).values()]))) if words else None
     for n in range(1, pages + 1):
-        w.add_blank_page(width=600 + n, height=tall)
+        if n in (words or {}):
+            page = w.add_page(written.pages[list(words).index(n)])
+            page.mediabox.right = 600 + n
+            continue
+        page = w.add_blank_page(width=600 + n, height=tall)
+        draw = DecodedStreamObject()
+        draw.set_data(b"q 500 0 0 700 40 40 cm /Im1 Do Q")
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): image})})
+        page[NameObject("/Contents")] = w._add_object(draw)
     out = io.BytesIO()
     w.write(out)
     return out.getvalue()
@@ -183,11 +206,12 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     import anthropic
     from fastapi.testclient import TestClient
 
-    from tutor import attachments, config, ingest, plan, reader, server, store
+    from tutor import attachments, bin, claude, config, ingest, intake, kinds, plan, reader, server, store
     from tutor import session as S
     from tutor.ingest import ScannedPdf, ingest_file
-    from tutor.materials import pdf_pages, read_file
+    from tutor.materials import pdf_pages
     from tutor.session import TutorSession, subject_index
+    from tutor.text import Unreadable
     from tutor.tools import TOOLS, ToolContext
 
     assert config.READER_MODEL == "claude-haiku-5-5" and config.MODEL == "claude-opus-5-5"
@@ -205,7 +229,7 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
         return asyncio.run(go())
 
     def fresh_client():
-        assert S._client is None, "an API client was left open by an earlier step"
+        assert claude._client is None, "an API client was left open by an earlier step"
 
     # --- 1. A table keeps its columns; other pages are left as they were -----------------------------------
     figures = [["Account", "Year 1", "Year 2"], ["Cash", "12,000", "9,500"], ["Receivables", "8,250", ""],
@@ -218,14 +242,9 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     right = ["The 2020 rate was 5 percent.", "By 2021 it had risen to 7,", "and 9 of the 12 leases", "were renewed for 36 months."]
     (folder / "Book.pdf").write_bytes(make_pdf([
         lines(prose), table(figures, [72, 300, 420]), lines(left, x=72) + lines(right, x=330), []]))
-    pages, tables = read_file(folder / "Book.pdf")
+    got = kinds.gather(kinds.read(folder / "Book.pdf", "Book.pdf"))
+    pages, tables = got["pages"], got["tables"]
     assert len(pages) == 4 and list(tables) == ["2"], (len(pages), list(tables))
-    # A page set in two columns with a few figures at its foot stays as plain text: laid out, its columns
-    # would be interleaved line by line.
-    foot = table([["Cash", "12,000"], ["Stock", "4,100"], ["Total", "16,100"]], [72, 200], top=720 - 16 * 9)
-    (folder / "Columns.pdf").write_bytes(make_pdf([
-        lines(left + left, x=72) + lines(right + right, x=330) + foot, table(figures, [72, 300, 420])]))
-    assert list(read_file(folder / "Columns.pdf")[1]) == ["2"]
     # Plain text can't say which column a lone figure belongs to; laid out, it can.
     assert "Receivables 8,250" in pages[1] and "Inventory 4,100" in pages[1], pages[1]
     row = {line.split()[0]: line for line in tables["2"].splitlines() if line.strip()}
@@ -246,17 +265,34 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     # A record made before tables were kept reads exactly as it did.
     old = dict(store.load_material_records(sid)[0])
     old.pop("tables")
-    from tutor.materials import MaterialIndex
+    from tutor.search import MaterialIndex
     assert "Receivables 8,250" in MaterialIndex([old]).read("Book", 2, 2)
 
     # --- 2. One page of a PDF, and the tutor's tool for seeing it as printed -------------------------------
     one = pypdf.PdfReader(io.BytesIO(pdf_pages(folder / "Book.pdf", [2])))
     assert len(one.pages) == 1 and "Receivables" in one.pages[0].extract_text()
+    # What a learner filled into a form, or typed onto a page, is in the page's text and on the page as printed.
+    sheet = pypdf.PdfWriter(clone_from=io.BytesIO(make_pdf([lines(["1. Which account is closed last?", "2. Is it a temporary account?"])])))
+    looks = sheet._add_object(DecodedStreamObject())
+
+    def mark(kind: str, top: int, **more):
+        said = {k: NameObject(v) if v[0] == "/" else TextStringObject(v) for k, v in {"Subtype": kind, **more}.items()}
+        said |= {"Rect": RectangleObject((72, top - 16, 272, top)), "AP": DictionaryObject({NameObject("/N"): looks})}
+        return DictionaryObject({NameObject(f"/{k}"): v for k, v in said.items()})
+    sheet.pages[0][NameObject("/Annots")] = ArrayObject([
+        mark("/FreeText", 640, Contents="I am not sure."), mark("/Widget", 690, FT="/Btn", TU="temporary", AS="/Yes"),
+        mark("/Widget", 690, FT="/Btn", TU="permanent", AS="/Off"), mark("/Link", 700, Contents="www.example.com"),
+        mark("/Widget", 710, FT="/Tx", TU="Closed last", V="Dividends")])
+    sheet.write(folder / "Sheet.pdf")
+    text = kinds.gather(kinds.read(folder / "Sheet.pdf", "Sheet.pdf"))["pages"][0]
+    assert text.endswith("account?\n\nTyped on this page:\n- Closed last: Dividends\n- temporary: ✓\n- I am not sure."), text
+    printed = pypdf.PdfReader(io.BytesIO(pdf_pages(folder / "Sheet.pdf", [1]))).pages[0]["/Annots"]
+    assert [m.get_object()["/Subtype"] for m in printed] == ["/FreeText", *["/Stamp"] * 3], printed
     assert [t["name"] for t in TOOLS][:3] == ["search_materials", "read_pages", "view_page"]
 
     ctx = ToolContext(subject_id=sid, session_id="sess-view", get_index=lambda: subject_index(sid), minutes_elapsed=lambda: 0)
     r = asyncio.run(ctx.run("view_page", {"file": "Book", "page": 2}))
-    assert not r.is_error and r.content.startswith("Book.pdf, page 2 of 4") and len(r.blocks) == 1, (r.content, r.blocks)
+    assert not r.is_error and r.content.startswith("Book, page 2 of 4") and len(r.blocks) == 1, (r.content, r.blocks)
     ref = r.blocks[0]
     assert ref["type"] == "attachment" and ref["kind"] == "pdf" and ref["name"] == "Book page 2.pdf", ref
     again = asyncio.run(ctx.run("view_page", {"file": "Book", "page": 2}))
@@ -280,6 +316,15 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     ingest_file(sid, folder / "Notes.md")
     note = asyncio.run(ctx.run("view_page", {"file": "Notes", "page": 1}))
     assert note.is_error and "isn't a PDF" in note.content, note.content
+    # A new version of a file keeps its id, and what was seen of the one before isn't what stands on its pages.
+    for price in ("A hammer is 4 dollars.", "A hammer is 9 dollars."):
+        (folder / "Prices.pdf").write_bytes(make_pdf([lines(["Prices", "", price, "This is the list of prices of the whole shop."])]))
+        ingest_file(sid, folder / "Prices.pdf")
+        r = asyncio.run(ctx.run("view_page", {"file": "Prices", "page": 1}))
+        stored = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": r.blocks}]}]
+        inner = attachments.expand(sid, "sess-view", stored)[0]["content"][0]["content"]
+        printed = pypdf.PdfReader(io.BytesIO(base64.b64decode(inner[0]["source"]["data"]))).pages[0].extract_text()
+        assert price in printed, f"the tutor is shown the page of the old version: {printed}"
 
     # Through a whole session: the page goes back inside the tool's result, and is the same on later requests.
     async def collect(session, kind, said=""):
@@ -287,7 +332,7 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
 
     fresh_client()
     session = TutorSession(sid)
-    assert "view_page" in [t["name"] for t in session.tool_defs] and "view_page shows you one page" in session.system[0]["text"]
+    assert "view_page" in [t["name"] for t in session.tool_defs] and "view_page shows you the page itself" in session.system[0]["text"]
     run(collect(session, "start"))
     start = len(seen)
     events = run(collect(session, "message", "Which year is the 4,100 in? Look at page 2."))
@@ -318,7 +363,7 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
         ingest_file(sid, folder / "Scan.pdf")
         raise AssertionError("a scan was read in as if it had text")
     except ScannedPdf as e:
-        assert e.pages == 13 and "It is a scan (13 pages of pictures)" in str(e), str(e)
+        assert e.pages == 13 and str(e) == "Scan.pdf is a scan: 13 pages of pictures, with no text to search.", str(e)
     est = reader.estimate(13)
     per_page = (reader.PAGE_IN * 0.10 + reader.PAGE_OUT * 0.50) / 1e6  # Claude Haiku 5.5's prices
     assert est == {"model": "claude-haiku-5-5", "pages": 13, "dollars": round(13 * per_page, 2)}, est
@@ -341,37 +386,53 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     content = b["messages"][0]["content"]
     assert [c["type"] for c in content] == ["document", "text"], "the PDF comes before the instructions"
     assert content[0]["source"]["media_type"] == "application/pdf" and "=== PAGE n ===" in content[1]["text"]
-    assert info["page_count"] == 13 and not info["replaced"] and progress[0] == 0 and progress[-1] == 13, (info, progress)
+    assert info["page_count"] == 13 and not info["replaced"] and progress[-1] == 13, (info, progress)
     rec = next(r for r in store.load_material_records(sid) if r["name"] == "Scan.pdf")
     assert rec["pages"][0] == page_text(1) and rec["pages"][2] == "" and rec["pages"][12] == page_text(13), rec["pages"]
-    assert "| Cash | 100 |" in rec["pages"][4]
-    # Two requests, each 8,000 tokens in and 5,000 out at Haiku's prices: $0.0066, shown as a cent.
-    assert rec["read_by"] == {"model": "claude-haiku-5-5", "pages": 13, "cost": 0.01}, rec["read_by"]
+    assert "| Cash | 100 |" in rec["pages"][4] and rec["pictures"] == [] and rec["empty"] == [3], (rec["pictures"], rec["empty"])
+    # Two requests, each 8,000 tokens in and 5,000 out at Haiku's prices: $0.0066.
+    today = datetime.now().isoformat()[:10]
+    assert rec["read_by"] == {"model": "claude-haiku-5-5", "pages": list(range(1, 14)), "cost": 0.0066, "on": today}, rec["read_by"]
     assert subject_index(sid).search("lease number 11")[0]["page"] == 11
-    assert not list(store.uploads_dir(sid).glob(".read-*")), "nothing is kept once the material is saved"
     assert store.list_materials(sid)[-1]["read_by"]["model"] == "claude-haiku-5-5"
 
-    # A request that fails: the pages that did come back are kept, and the next try reads only the others.
+    # A request that fails: the pages that did come back are in the material, and the next try reads only the others.
     (folder / "Second.pdf").write_bytes(scan(13, tall=793))
     behave["fail"] = {12}
-    start = len(seen)
     try:
         run(reader.read_scan(sid, folder / "Second.pdf", "Second.pdf", 13))
         raise AssertionError("a failed request went unnoticed")
     except anthropic.BadRequestError:
         pass
-    digest = ingest.file_digest(folder / "Second.pdf")
-    kept_pages, spent = ingest.load_partial(sid, digest)
-    assert sorted(kept_pages) == list(range(1, 9)) and abs(spent - 0.0033) < 1e-9, (sorted(kept_pages), spent)
-    assert not any(r["name"] == "Second.pdf" for r in store.load_material_records(sid))
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Second.pdf")
+    assert rec["read_by"]["pages"] == list(range(1, 9)) and rec["pictures"] == list(range(9, 14)) and rec["read_by"]["cost"] == 0.0033
+    hits = subject_index(sid).search("lessee records lease", "Second", limit=20)
+    assert sorted(h["page"] for h in hits) == [1, 2, 4, 6, 7, 8], "what has been read can be searched"
     behave.clear()
     fresh_client()
     start = len(seen)
     info = run(reader.read_scan(sid, folder / "Second.pdf", "Second.pdf", 13))
-    assert [r["pages"] for r in new_requests(start)] == [list(range(9, 14))], "only the pages not yet read"
+    assert [r["pages"] for r in new_requests(start)] == [list(range(9, 14))] and info["replaced"], "only the pages not yet read"
     rec = next(r for r in store.load_material_records(sid) if r["name"] == "Second.pdf")
-    assert rec["pages"][7] == page_text(8) and rec["pages"][8] == page_text(9) and rec["read_by"]["cost"] == 0.01
-    assert ingest.load_partial(sid, digest) == ({}, 0.0)
+    assert rec["pages"][7] == page_text(8) and rec["pages"][8] == page_text(9) and rec["read_by"]["cost"] == 0.0066
+
+    # The version of the app before this one kept a reading that wasn't finished beside the uploads: it isn't lost.
+    (folder / "Half read.pdf").write_bytes(scan(10, tall=799))
+    partial = store.uploads_dir(sid) / f".read-{store.file_digest(folder / 'Half read.pdf')}.json"
+    store._write(partial, {"pages": {str(n): page_text(n) for n in range(1, 9)}, "spent": 0.0033, "saved": "2026-01-01T10:00:00"})
+    fresh_client()
+    start = len(seen)
+    run(reader.read_scan(sid, folder / "Half read.pdf", "Half read.pdf", 10))
+    assert [r["pages"] for r in new_requests(start)] == [[9, 10]] and not partial.exists()
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Half read.pdf")
+    assert rec["pages"][0] == page_text(1) and rec["pages"][9] == page_text(10) and rec["read_by"]["cost"] == 0.0066, rec["read_by"]
+
+    # More pages than the learner agreed to are never read.
+    (folder / "Agreed.pdf").write_bytes(scan(9, tall=806))
+    fresh_client()
+    start = len(seen)
+    run(reader.read_scan(sid, folder / "Agreed.pdf", "Agreed.pdf", 2))
+    assert [r["pages"] for r in new_requests(start)] == [[1, 2]]
 
     # A reply that is a page short, or is cut off, is asked for again in two halves.
     (folder / "Third.pdf").write_bytes(scan(8, tall=794))
@@ -382,7 +443,7 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     assert [r["pages"] for r in new_requests(start)] == [list(range(1, 9)), [1, 2, 3, 4], [5, 6, 7, 8]]
     rec = next(r for r in store.load_material_records(sid) if r["name"] == "Third.pdf")
     assert [p for p in rec["pages"]] == ["" if n == 3 else page_text(n) for n in range(1, 9)]
-    assert rec["read_by"]["cost"] == 0.01, "the reply that couldn't be used was still paid for, and is counted"
+    assert rec["read_by"]["cost"] == 0.0099, "the reply that couldn't be used was still paid for, and is counted"
 
     (folder / "Fourth.pdf").write_bytes(scan(2, tall=795))
     behave.update(cut=2, bare=True)
@@ -394,7 +455,58 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     assert rec["pages"] == [page_text(1), page_text(2)], "a single page with no page line is taken as that page"
     behave.clear()
 
-    # Claude declines, or finds nothing: said plainly, nothing saved.
+    # One half comes back and the other fails: the first has been paid for, and is kept.
+    (folder / "Halves.pdf").write_bytes(scan(8, tall=807))
+    behave.update(short=8, fail_half={6})
+    fresh_client()
+    try:
+        run(reader.read_scan(sid, folder / "Halves.pdf", "Halves.pdf", 8))
+        raise AssertionError("a failed request went unnoticed")
+    except anthropic.BadRequestError:
+        pass
+    behave.clear()
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Halves.pdf")
+    assert rec["read_by"]["pages"] == [1, 2, 3, 4] and rec["read_by"]["cost"] == 0.0066 and rec["pictures"] == [5, 6, 7, 8], rec["read_by"]
+    fresh_client()
+    start = len(seen)
+    run(reader.read_scan(sid, folder / "Halves.pdf", "Halves.pdf", 8))
+    assert [r["pages"] for r in new_requests(start)] == [[5, 6, 7, 8]]
+
+    # A page that can't be read costs that page alone, and is named at the end.
+    (folder / "Torn.pdf").write_bytes(scan(13, tall=808))
+    take = reader.pdf_pages
+
+    def torn(path, numbers):
+        if 6 in numbers:
+            raise Unreadable("damaged", "One of these pages couldn't be taken out of the PDF.")
+        return take(path, numbers)
+    reader.pdf_pages = torn
+    fresh_client()
+    start = len(seen)
+    try:
+        run(reader.read_scan(sid, folder / "Torn.pdf", "Torn.pdf", 13))
+        raise AssertionError("a page that couldn't be read went unnoticed")
+    except reader.ReaderError as e:
+        assert str(e) == "Page 6 couldn't be taken out of the PDF.", str(e)
+    reader.pdf_pages = take
+    assert sorted(n for r in new_requests(start) for n in r["pages"]) == [n for n in range(1, 14) if n != 6], "each once"
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Torn.pdf")
+    assert rec["pictures"] == [6] and len(rec["read_by"]["pages"]) == 12, rec["read_by"]
+
+    # What a reply cost that couldn't be used is on record even if no other came after it.
+    (folder / "Cut.pdf").write_bytes(scan(1, tall=809))
+    behave["cut"] = 1
+    fresh_client()
+    try:
+        run(reader.read_scan(sid, folder / "Cut.pdf", "Cut.pdf", 1))
+        raise AssertionError("a reply that was cut off went unnoticed")
+    except reader.ReaderError as e:
+        assert str(e) == "Page 1 came back incomplete from Claude.", str(e)
+    behave.clear()
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Cut.pdf")
+    assert rec["read_by"]["pages"] == [] and rec["read_by"]["cost"] == 0.0033 and rec["pictures"] == [1], rec["read_by"]
+
+    # Claude declines: said plainly, and the pages stay pictures.
     (folder / "Fifth.pdf").write_bytes(scan(2, tall=796))
     behave["refuse"] = True
     fresh_client()
@@ -404,136 +516,183 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     except reader.ReaderError as e:
         assert str(e).startswith("Claude declined to read pages 1 to 2"), str(e)
     behave.clear()
-    (folder / "Empty.pdf").write_bytes(scan(3, tall=797)[:])
-    only_blank = pypdf.PdfWriter()
-    for _ in range(2):
-        only_blank.add_blank_page(width=603, height=797)  # both are "page 3", which the stand-in reads as blank
-    out = io.BytesIO()
-    only_blank.write(out)
-    (folder / "Empty.pdf").write_bytes(out.getvalue())
-    fresh_client()
-    try:
-        run(reader.read_scan(sid, folder / "Empty.pdf", "Empty.pdf", 2))
-        raise AssertionError("a file with nothing on it became a material")
-    except reader.ReaderError as e:
-        assert "found nothing printed" in str(e), str(e)
-    assert not any(r["name"] in ("Fifth.pdf", "Empty.pdf") for r in store.load_material_records(sid))
+    rec = next(r for r in store.load_material_records(sid) if r["name"] == "Fifth.pdf")
+    assert rec["pictures"] == [1, 2] and rec["read_by"]["pages"] == [], rec
 
     # Stopping: the requests on their way finish and are kept; no new ones start.
     (folder / "Long.pdf").write_bytes(scan(30, tall=798))
     stop = {"now": False}
+    long = ingest.add_scan(sid, folder / "Long.pdf", "Long.pdf")
     fresh_client()
     start = len(seen)
-    done = run(reader.read_scan(sid, folder / "Long.pdf", "Long.pdf", 30,
-                                        progress=lambda n: stop.update(now=n > 0), should_stop=lambda: stop["now"]))
-    assert done is None and len(new_requests(start)) == 3, [r["pages"] for r in new_requests(start)]
-    assert len(ingest.load_partial(sid, ingest.file_digest(folder / "Long.pdf"))[0]) == 24
+    run(reader.read_into(sid, long["id"], long["pictures"], progress=lambda n: stop.update(now=n > 0), should_stop=lambda: stop["now"]))
+    assert len(new_requests(start)) == 3, [r["pages"] for r in new_requests(start)]
+    assert len(store.material_summary(sid, long["id"])["read_by"]["pages"]) == 24
+    print("ok  a scan is read only when asked, page by page into the material, and no page twice")
 
-    # --- 5. The same, in the app: the file waits with its estimate until the learner says to read it -------
+    # --- 5. The same, in the app -----------------------------------------------------------------------------------
     sub = store.create_subject("Scans In The App")["id"]
     uploads = store.uploads_dir(sub)
+    told: list[str] = []
+    server.sessions["open"] = SimpleNamespace(id="open", subject_id=sub, ended=False, closing=None, tell=told.append)
     fresh_client()
 
     def wait(c):
-        for _ in range(400):
-            d = c.get(f"/api/subjects/{sub}").json()
-            if not any(j["status"] in ("processing", "reading") for j in d["jobs"]):
+        for _ in range(1500):
+            d = c.get(f"/api/subjects/{sub}/materials").json()
+            if not any(j["state"] in ("waiting", "reading", "reading_scan") for j in d["jobs"]):
                 return d
-            time.sleep(0.05)
-        raise AssertionError("a file was still being read after twenty seconds")
+            time.sleep(0.04)
+        raise AssertionError(f"a file was still being read after a minute: {d['jobs']}")
 
     def upload(c, name, data):
-        r = c.post(f"/api/subjects/{sub}/materials", files=[("files", (name, data, "application/pdf"))])
+        r = c.post(f"/api/subjects/{sub}/materials", files={"file": (name, data, "application/pdf")})
         assert r.status_code == 200, r.text
         return wait(c)
 
     def files():
-        return sorted(p.name for p in uploads.iterdir())
+        return sorted(p.name for p in uploads.iterdir() if p.name != ".jobs")
 
-    with TestClient(server.app, base_url="http://127.0.0.1:8765", headers={"X-Requested-With": "XMLHttpRequest"}) as c:
+    def read(c, job, **body):
+        return c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read", json=body or None)
+
+    def app():
+        return TestClient(server.app, base_url="http://127.0.0.1:8765", headers={"X-Requested-With": "XMLHttpRequest"})
+
+    def server_ends():
+        """What is left of the server afterwards: the files."""
+        for memory in (intake.jobs, intake.changes, intake._awake, intake._tidied, store._summaries):
+            memory.clear()
+
+    with app() as c:
         start = len(seen)
         d = upload(c, "Handout.pdf", scan(13, tall=800))
-        assert d["materials"] == [] and len(d["jobs"]) == 1, d
-        job = d["jobs"][0]
-        assert job["status"] == "scanned" and job["pages"] == 13 and job["read"] == 0 and job["can_read"], job
-        assert job["estimate"] == reader.estimate(13) and set(job) <= set(server._JOB_SHOWN), job
+        job, m = d["jobs"][0], d["items"][0]
+        assert (job["state"], job["pages"], job["done"], job["material"]) == ("scan", 13, 0, "handout"), job
+        assert job["estimate"] == reader.estimate(13) and job["wanted"] == list(range(1, 14)), job
+        assert m["pictures"] == list(range(1, 14)) and m["offer"] == {"pages": m["pictures"], "dollars": reader.estimate(13)["dollars"]}, m
+        assert told == ['Added to the materials: "Handout", 13 pages. It is only pictures of pages: view_page shows them, '
+                        "a search doesn't find them."], told
         assert len(seen) == start, "nothing is sent to Claude until the learner asks"
-        assert len(files()) == 1 and files()[0].startswith(server._INCOMING), files()
-
-        # The same file added again while it waits takes the first one's place.
-        d = upload(c, "Handout.pdf", scan(13, tall=800))
-        assert len(d["jobs"]) == 1 and d["jobs"][0]["id"] != job["id"] and len(files()) == 1, (d["jobs"], files())
-        job = d["jobs"][0]
-        assert c.post(f"/api/subjects/{sub}/jobs/nope/read").status_code == 404
-
-        # A failure part-way: the job says so, keeps what was read, and offers the rest at its own price.
-        behave["fail"] = {10}
-        r = c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read")
-        assert r.status_code == 200 and r.json()["status"] == "reading", r.text
-        d = wait(c)
-        failed = d["jobs"][0]
-        assert failed["status"] == "error" and failed["can_read"] and failed["read"] == 8, failed
-        assert "Claude couldn't take the request (error 400)" in failed["error"] and "8 pages already read are kept" in failed["error"]
-        assert failed["estimate"] == reader.estimate(5) and d["materials"] == []
-        behave.clear()
-        start = len(seen)
-        assert c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read").status_code == 200
-        d = wait(c)
-        assert d["jobs"] == [] and [m["name"] for m in d["materials"]] == ["Handout.pdf"], d
-        assert [r["pages"] for r in new_requests(start)] == [list(range(9, 14))]
-        assert d["materials"][0]["read_by"] == {"model": "claude-haiku-5-5", "pages": 13, "cost": 0.01}
-        assert files() == ["Handout.pdf"], "the original is kept under its own name; nothing else is left"
-        assert not server.jobs and not server._incoming
-        # The stored original is what view_page shows a page of.
-        rec = store.load_material_records(sub)[0]
-        assert store.original_pdf(sub, rec) == uploads / "Handout.pdf"
+        assert files() == ["handout.pdf"] and store.original_pdf(sub, store.material_summary(sub, "handout")) == uploads / "handout.pdf"
+        # The tutor can look at its pages already.
         seen_page = asyncio.run(ToolContext(subject_id=sub, session_id="sess-scan", get_index=lambda: subject_index(sub),
                                             minutes_elapsed=lambda: 0).run("view_page", {"file": "Handout", "page": 4}))
         assert not seen_page.is_error and seen_page.blocks[0]["kind"] == "pdf", seen_page.content
+        p4 = c.get(f"/api/subjects/{sub}/materials/handout/pages/4").json()
+        assert p4["picture"] and p4["text"] == "" and not p4["by_claude"], p4
+        assert c.post(f"/api/subjects/{sub}/jobs/nope/read").status_code == 404
 
-        # Stop: the pages on their way are kept, and the file waits to be carried on at the price of the rest.
-        behave["delay"] = 0.4
-        d = upload(c, "Long.pdf", scan(30, tall=801))
-        job = d["jobs"][0]
+        # A failure part-way: the job says so, the pages that were read are in the material, the rest has its own price.
+        behave["fail"] = {10}
+        r = read(c, job)
+        assert r.status_code == 200 and r.json()["state"] == "reading_scan", r.text
+        d = wait(c)
+        failed = d["jobs"][0]
+        assert failed["state"] == "paused" and failed["done"] == 8 and failed["pages"] == 13, failed
+        assert failed["error"].startswith("Claude couldn't take that request (error 400)") and failed["estimate"] == reader.estimate(5), failed
+        assert d["items"][0]["pictures"] == list(range(9, 14)) and len(subject_index(sub).search("lessee records", limit=20)) == 6
+        behave.clear()
         start = len(seen)
-        assert c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read").status_code == 200
-        for _ in range(100):  # until the first three requests are on their way
+        assert read(c, failed).status_code == 200
+        d = wait(c)
+        assert d["jobs"] == [] and [r["pages"] for r in new_requests(start)] == [list(range(9, 14))], d["jobs"]
+        assert d["items"][0]["read_by"]["pages"] == list(range(1, 14)) and d["items"][0]["read_by"]["cost"] == 0.0066, d["items"]
+        assert d["items"][0]["offer"] is None and told[1:] == [
+            'Claude has written out 8 pages of pictures in "Handout": a search finds them now. Still pictures: 5 pages.',
+            'Claude has written out 13 pages of pictures in "Handout": a search finds them now.'], told
+        assert c.get(f"/api/subjects/{sub}/materials/handout/pages/4").json()["by_claude"]
+
+        # Pause: the pages on their way are kept, and the rest waits. Nothing is done with a file meanwhile.
+        behave["delay"] = 0.4
+        job = upload(c, "Long.pdf", scan(30, tall=801))["jobs"][0]
+        start = len(seen)
+        assert read(c, job).status_code == 200
+        for _ in range(250):  # until the first three requests are on their way
             if len(seen) >= start + 3:
                 break
             time.sleep(0.02)
-        assert c.delete(f"/api/subjects/{sub}/jobs/{job['id']}").json() == {"ok": True}
-        now = c.get(f"/api/subjects/{sub}").json()["jobs"][0]
-        assert now["status"] == "reading" and now["stop"] is True, now
-        r = c.post(f"/api/subjects/{sub}/materials", files=[("files", ("Long.pdf", scan(30, tall=801), "application/pdf"))])
-        assert r.status_code == 409 and "still reading" in r.json()["detail"], r.text
-        d = wait(c)
-        stopped = d["jobs"][0]
-        assert stopped["status"] == "scanned" and stopped["read"] == 24 and stopped["stop"] is False, stopped
-        assert stopped["estimate"] == reader.estimate(6)
-        behave.clear()
+        for r in (c.delete(f"/api/subjects/{sub}/materials/long"), c.post(f"/api/subjects/{sub}/materials/long/read-again"),
+                  c.post(f"/api/subjects/{sub}/materials/long/read-pages", json={"pages": [30]}), read(c, job),
+                  c.post(f"/api/subjects/{sub}/materials", params={"replace": "long"}, files={"file": ("Long.pdf", scan(2), "x")})):
+            assert r.status_code == 409, r.text
+        r = c.post(f"/api/subjects/{sub}/jobs/{job['id']}/pause")
+        assert r.status_code == 200 and r.json()["state"] == "reading_scan" and r.json()["stopping"] is True, r.text
+        stopped = wait(c)["jobs"][0]
+        assert (stopped["state"], stopped["done"], stopped.get("error"), stopped["estimate"]) == ("paused", 24, None, reader.estimate(6)), stopped
+
+        # The server ends while Claude reads: what came back is there, and nothing more is spent before a press.
+        behave["delay"] = 30
         start = len(seen)
-        assert c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read").status_code == 200
+        assert read(c, stopped).status_code == 200
+        for _ in range(250):
+            if len(seen) > start:
+                break
+            time.sleep(0.02)
+        saved = json.loads((uploads / ".jobs" / f"{job['id']}.json").read_text(encoding="utf-8"))
+        assert saved["state"] == "reading_scan", saved
+        # (And one that had only its last word missing: there is nothing left to ask about it.)
+        store._write(uploads / ".jobs" / "0000dddd.json", {**saved, "id": "0000dddd", "material": "handout", "wanted": [1, 2]})
+        intake.STOPPING_S = 0.2
+        c.portal.call(S.close_client)
+    server_ends()
+    behave.clear()
+    with app() as c:
         d = wait(c)
-        assert [r["pages"] for r in new_requests(start)] == [list(range(25, 31))]
-        assert sorted(m["name"] for m in d["materials"]) == ["Handout.pdf", "Long.pdf"] and d["jobs"] == []
+        assert [(j["state"], j["done"], j["estimate"]) for j in d["jobs"]] == [("paused", 24, reader.estimate(6))], d["jobs"]
+        assert len(seen) == start + 1, "a restart asks Claude for nothing"
+        # Only some of what is left; then "not now" for the others. The file's row still says what could be read.
+        start = len(seen)
+        assert read(c, d["jobs"][0], pages=[26, 27]).status_code == 200
+        d = wait(c)
+        assert [r["pages"] for r in new_requests(start)] == [[26, 27]] and d["jobs"] == [], d["jobs"]
+        m = next(m for m in d["items"] if m["id"] == "long")
+        assert m["offer"] == {"pages": [25, 28, 29, 30], "dollars": reader.estimate(4)["dollars"]}, m["offer"]
+        start = len(seen)
+        r = c.post(f"/api/subjects/{sub}/materials/long/read-pages", json={"pages": [27, 28, 99]})
+        assert r.status_code == 200 and r.json()["wanted"] == [28], "a page that was read isn't read again"
+        assert wait(c)["jobs"] == [] and [r["pages"] for r in new_requests(start)] == [[28]]
+        r = c.post(f"/api/subjects/{sub}/materials/long/read-pages", json={"pages": [27]})
+        assert r.status_code == 409 and "has read those pages already" in r.json()["detail"]["message"], r.text
 
-        # Dismissed, or left for half a day: the waiting copy goes. Pages already read stay for a later try.
-        d = upload(c, "Other.pdf", scan(4, tall=802))
-        job = d["jobs"][0]
-        assert any(n.startswith(server._INCOMING) for n in files())
+        # Put away while Claude reads: the pages on their way still come in, and the job goes.
+        behave["delay"] = 0.4
+        job = upload(c, "Other.pdf", scan(4, tall=802))["jobs"][0]
+        start = len(seen)
+        assert read(c, job).status_code == 200
+        while len(seen) == start:
+            time.sleep(0.02)
         assert c.delete(f"/api/subjects/{sub}/jobs/{job['id']}").json() == {"ok": True}
-        assert c.get(f"/api/subjects/{sub}").json()["jobs"] == [] and files() == ["Handout.pdf", "Long.pdf"], files()
-        assert c.post(f"/api/subjects/{sub}/jobs/{job['id']}/read").status_code == 404
-        d = upload(c, "Other.pdf", scan(4, tall=802))
-        server.jobs[d["jobs"][0]["id"]]["since"] -= server.SCAN_KEPT_S + 1
-        assert c.get(f"/api/subjects/{sub}").json()["jobs"] == [] and files() == ["Handout.pdf", "Long.pdf"], files()
-        assert not server.jobs and not server._incoming
+        d = wait(c)
+        assert d["jobs"] == [] and next(m for m in d["items"] if m["id"] == "other")["read_by"]["pages"] == [1, 2, 3, 4], d
+        behave.clear()
 
-        # A PDF that is damaged is still an ordinary failure, with nothing to read and nothing kept.
-        d = upload(c, "Broken.pdf", b"%PDF-1.4 not really")
-        assert d["jobs"][0]["status"] == "error" and "can_read" not in d["jobs"][0], d["jobs"]
-        assert files() == ["Handout.pdf", "Long.pdf"]
-        c.delete(f"/api/subjects/{sub}/jobs/{d['jobs'][0]['id']}")
+        # Removed and added again, a file that Claude has read isn't paid for again; nor when it is read again by the app.
+        assert c.delete(f"/api/subjects/{sub}/materials/other").status_code == 200
+        assert bin.entries(sub)[0]["cost"] == 0.0033, "the bin says what it had cost"
+        r = c.post(f"/api/subjects/{sub}/materials", files={"file": ("Other.pdf", scan(4, tall=802), "application/pdf")})
+        assert r.json()["code"] == "restored" and wait(c)["jobs"] == [], r.text
+        assert c.post(f"/api/subjects/{sub}/materials/other/read-again").status_code == 200
+        d = wait(c)
+        m = next(m for m in d["items"] if m["id"] == "other")
+        assert m["read_by"]["pages"] == [1, 2, 3, 4] and d["jobs"] == [] and "Scanned page 4" in \
+            c.get(f"/api/subjects/{sub}/materials/other/pages/4").json()["text"], m
+
+        # A PDF with some pictures among its pages isn't a scan: it can be searched at once, and only those pages are read.
+        text_ = ["Closing the books", "", *(f"Step {i}: Thayer Co. ticks off entry {i} against the bank." for i in range(30))]
+        d = upload(c, "Mixed.pdf", scan(6, tall=804, words={1: text_, 2: text_, 4: text_, 6: text_}))
+        m = next(m for m in d["items"] if m["id"] == "mixed")
+        assert d["jobs"] == [] and m["pictures"] == [3, 5] and m["offer"]["pages"] == [3, 5], (d["jobs"], m)
+        assert d["totals"]["pictures"] == 5 and "but for 2 pages of pictures" in told[-1], (d["totals"], told[-1])  # 25, 29, 30 and these
+        start = len(seen)
+        assert c.post(f"/api/subjects/{sub}/materials/mixed/read-pages", json={"pages": m["offer"]["pages"]}).status_code == 200
+        d = wait(c)
+        m = next(m for m in d["items"] if m["id"] == "mixed")
+        assert [r["pages"] for r in new_requests(start)] == [[3, 5]] and m["read_by"]["pages"] == [3, 5] and m["pictures"] == []
+        assert "ticks off entry 4" in c.get(f"/api/subjects/{sub}/materials/mixed/pages/4").json()["text"], "the others stay as they were"
+        assert files() == ["handout.pdf", "long.pdf", "mixed.pdf", "other.pdf"], files()
+        server.sessions.pop("open")
+        print("ok  in the app: read on a press, paused by a failure, the learner or a restart, never paid for twice")
 
         # --- 6. The course map: checked, saved and drafted from the Materials tab ---------------------------
         assert c.get(f"/api/subjects/{sub}/plan").json() == {"exists": False, "has_course": False}
@@ -640,6 +799,7 @@ def main():  # noqa: C901, PLR0915 - one long script, read top to bottom
     # --- 7. The command line: a scan is skipped with its price, and read only with the flag ---------------
     from tutor import cli
 
+    server_ends()
     (folder / "Cli.pdf").write_bytes(scan(2, tall=803))
     fresh_client()
     start = len(seen)

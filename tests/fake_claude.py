@@ -1,14 +1,17 @@
 """A stand-in for the Claude Messages API, for stress-testing the tutor app without real API calls.
 
 It behaves like a minimal tutor and can be told to misbehave by what the learner says:
-  "slow"    stream a long reply slowly (for interrupting and talking over it)
+  "slow"    stream a long reply slowly (for interrupting and talking over it); "draw slowly" and "board slowly"
+            write those boards at about the pace Claude does
+  "look up WORDS"   say a word first, then search the materials for them, then answer
   "board"   put a wide table on the board
   "long"    a very long reply
   "error"   answer HTTP 500 five times in a row (more than the app's own retries), then answer; the count
             starts again after half a minute without one, so each test run sees the same thing
   "overload" answer HTTP 529 (overloaded)
   "refuse"  stop with a refusal
-  "done" / "finished" / "next"   tick off the current step via complete_plan_task (read from the app's /api/today)
+  "done" / "finished" / "next"   tick off the current step via complete_plan_task (read from the app's /api/today); one that is
+                               done with the tutor has a topic recorded along with it (record_progress)
   "I got N out of M" / "N of M"  record that score for the last scored step via complete_plan_task
   "more time"   set_day_time +60 for today
   "view page N of NAME"   look at that page of a material as printed, via view_page
@@ -16,7 +19,7 @@ It behaves like a minimal tutor and can be told to misbehave by what the learner
   "right" / "wrong"   log a first attempt at a question (log_answer), then a word about it
   "answered"    show a question already answered, the learner's choice and the right one marked
   "quiz"        show a question with choices to tap
-Notes from the app ("[App: ...]") get a short spoken reply.
+Notes from the app ("[App: ...]") get a short spoken reply, and the start of a session a greeting.
 
 It also answers the two requests the app makes outside a session:
   a scanned PDF to write out   made-up text for each page, slowly enough to watch; the first request that
@@ -41,8 +44,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8798
-APP = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8766"
+APP = "http://127.0.0.1:8766"  # the app this stands in for Claude to (asked for today's plan, see today)
 app = FastAPI()
 count = {"n": 0, "errors": 0, "error_at": 0.0, "scan_refused": False}
 DRAFT = {
@@ -57,6 +59,10 @@ DRAFT = {
     "exams": [{"code": "ME1", "title": "Mini exam 1", "minutes": 60, "simulated": False, "after": "U2", "covers": ["U1", "U2"]}],
 }
 log: list[dict] = []
+# A test that runs this in its own process (see page_app.py) can add replies of its own: words the learner says -> a
+# function of (what they said, a number to make ids from) giving (blocks, stop_reason, seconds between pieces). For example
+#     fake_claude.script["show leases"] = lambda said, n: ([THINKING, tool("show_on_board", {...}, f"toolu_{n}")], "tool_use", 0)
+script: dict = {}
 
 
 def today() -> dict:
@@ -83,9 +89,11 @@ def message(blocks, stop_reason, n):
 THINKING = ({"type": "thinking", "thinking": "", "signature": ""}, [{"type": "signature_delta", "signature": "sig"}])
 
 
-def tool(name, args, tid):
+def tool(name, args, tid, chunk=24):
+    """A tool call, its input arriving in pieces as it does from Claude. A call that speaks has its words (`say`) first."""
+    raw = json.dumps(args)
     return ({"type": "tool_use", "id": tid, "name": name, "input": {}},
-            [{"type": "input_json_delta", "partial_json": json.dumps(args)}])
+            [{"type": "input_json_delta", "partial_json": raw[i:i + chunk]} for i in range(0, len(raw), chunk)])
 
 
 def text(s, chunk=12):
@@ -138,50 +146,60 @@ def shapes(message) -> list:
 
 
 def plan(messages, n):
-    """(blocks, stop_reason, delay_per_chunk)"""
+    """(blocks, stop_reason, delay_per_chunk). For the delay also a function: nothing follows the first piece of a tool call
+    until it says so."""
     results = last_tool_results(messages)
     if results and not last_text(messages).strip():
         nxt = re.search(r"Next step \(the app now shows it\): \[([\w-]+)\] ([^(]+)", results)
-        if "wrap up the day" in results:
+        if "last item planned for today" in results:
             return [THINKING, text("Great work today. That's everything; tomorrow we pick up the next module.")], "end_turn", 0
         if nxt:
             return [THINKING, text(f"Recorded. Next up: {nxt.group(2).strip()}. Let's go.")], "end_turn", 0
         return [THINKING, text("Done. Take a look at the board.")], "end_turn", 0
     role = messages[-1]["role"]
     said = last_text(messages)
-    if said.startswith("[The learner") and "]\n" in said:
-        said = said.split("]\n", 1)[1]  # the cut-off note quotes the tutor; match only what the learner said
+    while said.startswith(("[App:", "[The learner", "[The reader")) and "]\n" in said:
+        said = said.split("]\n", 1)[1]  # the app's notes come first (one quotes the tutor): match only what the learner said
     low = said.lower()
+    for words, reply in script.items():
+        if words.lower() in low and role == "user":
+            return reply(said, n)
     if role == "system":
-        return [THINKING, tool("save_session_summary", {"summary": "Stress test session.", "next_start": "Next module",
+        return [THINKING, tool("save_session_summary", {"say": "Good work today. Look over the last question before next time.",
+                                                         "summary": "Stress test session.", "next_start": "Next module",
                                                          "modules": ["F2-M5"], "weak_spots": [], "open_items": []},
                                 f"toolu_{n}")], "tool_use", 0
+    if said.startswith(("[The learner has just started", "[The reader has just started")):
+        return [THINKING, text("Hello. What do you remember from last time?")], "end_turn", 0
     if said.startswith("[App:"):
         if "tapped Begin" in said:
-            return [THINKING, tool("show_on_board", {"title": "Today", "content": "1. Warm-up\n2. The plan"}, f"toolu_{n}")], "tool_use", 0
+            return [THINKING, tool("show_on_board", {"say": "Here is today. Ready for the warm-up?", "title": "Today", "content": "1. Warm-up\n2. The plan"}, f"toolu_{n}")], "tool_use", 0
         if "first attempt" in said and "ask for" in said:
             return [THINKING, text("Nice. How many did you get right on the first try?")], "end_turn", 0
         if "last step planned for today" in said:
             return [THINKING, text("That was the last step. Let's wrap up.")], "end_turn", 0
         return [THINKING, text("Got it. Carry on with the next step on your card.")], "end_turn", 0
+    pace = 0.03 if "slow" in low else 0  # "draw slowly", "board slowly": to watch a board being written
     if "overload" in low:
         return "overload", None, 0
     if "reading" in low:
         return [THINKING, tool("keep_listening", {}, f"toolu_{n}")], "tool_use", 0
     if re.search(r"\b(right|wrong)\b", low):
         count["question"] = count.get("question", 0) + 1
-        return [THINKING, tool("log_answer", {"set": "F2-M5-mcq", "question": f"MCQ-{count['question']}",
-                                              "correct": "wrong" not in low}, f"toolu_{n}")], "tool_use", 0
+        right = "wrong" not in low
+        return [THINKING, tool("log_answer", {"say": "Yes. Why does that follow?" if right else "Not quite. What made you pick it?",
+                                              "set": "F2-M5-mcq", "question": f"MCQ-{count['question']}",
+                                              "correct": right}, f"toolu_{n}")], "tool_use", 0
     if "answered" in low:
         content = ("**MCQ-08564** Which is a difference between the income tax basis and GAAP?\n\n"
                    "```answered\nA. The tax basis excludes nontaxable revenue [picked]\nB. GAAP needs detailed tax "
                    "disclosures\nC. The tax basis needs no lease disclosures\nD. Some items are recognised in different "
                    "periods [correct]\n```")
-        return [THINKING, tool("show_on_board", {"title": "MCQ-08564", "content": content}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "Here is that one again. What does D have that A doesn't?", "title": "MCQ-08564", "content": content}, f"toolu_{n}")], "tool_use", 0
     if "quiz" in low:
         content = ("Which basis recognises revenue when cash is received?\n\n"
                    "```choices\nA. Accrual basis\nB. Cash basis\nC. Modified accrual\nD. Income tax basis\n```")
-        return [THINKING, tool("show_on_board", {"title": "Question", "content": content}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "Which basis is it?", "title": "Question", "content": content}, f"toolu_{n}")], "tool_use", 0
     page = re.search(r"view page (\d+) of (.+)", said, re.IGNORECASE)
     if page:
         return [THINKING, tool("view_page", {"file": page.group(2).strip(" ."), "page": int(page.group(1))}, f"toolu_{n}")], "tool_use", 0
@@ -194,7 +212,10 @@ def plan(messages, n):
             return "error", None, 0
     if "refuse" in low:
         return [THINKING], "refusal", 0
-    if "slow" in low:
+    if "look up" in low:
+        return [THINKING, text("Let me find that."), tool("search_materials", {"query": low.split("look up", 1)[1].strip(" .") or "revenue"},
+                                                          f"toolu_{n}")], "tool_use", 0
+    if "slow" in low and not re.search(r"\b(draw|board)\b", low):
         return [THINKING, text("This is a slow reply. " * 25, chunk=6)], "end_turn", 0.08
     if "long" in low:
         return [THINKING, text("Here is a very long explanation. " * 120)], "end_turn", 0
@@ -224,20 +245,21 @@ def plan(messages, n):
             'font-size="16" text-anchor="middle">Day 10</text><circle cx="450" cy="60" r="6" fill="#a33a2b"/>'
             '<text x="450" y="95" font-size="16" text-anchor="middle">Day 30</text></svg>\n```'
         )
-        return [THINKING, tool("show_on_board", {"title": "Every drawing", "content": content}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "This is every drawing there is. What is missing from the entry?",
+                                                 "title": "Every drawing", "content": content}, f"toolu_{n}")], "tool_use", pace
     if "journal" in low:  # a realistic board: a problem, then the entry, numbers in their own columns
         content = ("**Thayer Co.** sells $12,000 of goods on account, 2/10, n/30, and the customer pays within 10 days.\n\n"
                    "| Account | Debit | Credit |\n|---|---|---|\n| Accounts receivable | $12,000 | |\n| Sales revenue | | $12,000 |\n\n"
                    "What entry records the payment?")
-        return [THINKING, tool("show_on_board", {"title": "Question 12", "content": content}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "They paid within ten days. What entry records it?", "title": "Question 12", "content": content}, f"toolu_{n}")], "tool_use", 0
     if "add to it" in low:
         content = ("**Payment within the discount period**\n\n| Account | Debit | Credit |\n|---|---|---|\n"
                    "| Cash | $11,760 | |\n| Sales discounts | 240 | |\n| Accounts receivable | | $12,000 |")
-        return [THINKING, tool("show_on_board", {"content": content, "mode": "append"}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "So here is the payment.", "content": content, "mode": "append"}, f"toolu_{n}")], "tool_use", 0
     if "board" in low:
         rows = "\n".join(f"| {i} | Account {i} with a fairly long name | ${i * 1234:,} | ${i * 777:,} | note {'x' * 30} |" for i in range(1, 40))
         table = "| # | Account | Debit | Credit | Note |\n|---|---|---|---|---|\n" + rows
-        return [THINKING, tool("show_on_board", {"title": "Big table", "content": table}, f"toolu_{n}")], "tool_use", 0
+        return [THINKING, tool("show_on_board", {"say": "Take a look at the board.", "title": "Big table", "content": table}, f"toolu_{n}")], "tool_use", pace
     if "more time" in low:
         v = today()
         return [THINKING, tool("set_day_time", {"date": v["date"], "minutes": v["budget"] + 60}, f"toolu_{n}")], "tool_use", 0
@@ -246,9 +268,14 @@ def plan(messages, n):
         return [THINKING, tool("complete_plan_task", {"task_id": scored_task(messages), "correct": int(score.group(1)),
                                                        "total": int(score.group(2))}, f"toolu_{n}")], "tool_use", 0
     if any(w in low for w in ("done", "finished", "next")):
-        cur = today().get("current")
-        if cur:
-            return [THINKING, tool("complete_plan_task", {"task_id": cur}, f"toolu_{n}")], "tool_use", 0
+        v = today()
+        step = next((s for s in v.get("steps", []) if s["task"] == v.get("current")), None)
+        if step:
+            shown = [] if step["where"] == "course" else [tool("record_progress", {
+                "say": "", "module": step["module"] or "Everything so far", "topic": f"Main ideas of {step['module'] or 'it all'}",
+                "status": "Practised with support", "evidence": "Explained them with a hint.", "learner_words": said[:40],
+                "independent": False}, f"toolu_{n}r")]
+            return [THINKING, *shown, tool("complete_plan_task", {"task_id": step["task"]}, f"toolu_{n}")], "tool_use", 0
     return [THINKING, text(f"You said: {said[:80]}. Tell me more.")], "end_turn", 0
 
 
@@ -284,7 +311,10 @@ async def messages(req: Request):
     async def stream():
         for e in message(blocks, stop, n):
             yield f"event: {e['type']}\ndata: {json.dumps(e)}\n\n"
-            if delay and e["type"] == "content_block_delta":
+            if callable(delay):
+                while e.get("delta", {}).get("type") == "input_json_delta" and not delay():
+                    await asyncio.sleep(0.02)
+            elif delay and e["type"] == "content_block_delta":
                 await asyncio.sleep(delay)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
@@ -301,4 +331,5 @@ async def model(model: str):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    APP = sys.argv[2] if len(sys.argv) > 2 else APP
+    uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]) if len(sys.argv) > 1 else 8798, log_level="warning")

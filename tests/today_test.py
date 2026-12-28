@@ -57,6 +57,10 @@ print("How:", steps[0]["how"])
 first = steps[0]["task"]
 assert steps[0]["where"] == "course" and steps[0]["minutes"] == 112, steps[0]  # 112 of the videos' 132 minutes
 assert "Today: videos 1 to 5 of 6. Stop after video 5;" in steps[0]["how"], steps[0]["how"]  # the rest: tomorrow
+# The tutor is told the same: in its instructions, and when the step comes up next.
+pl = P.load_plan(SID)
+assert "(1h 52m, part of 2h 12m still to do; videos 1 to 5 of 6). Summit → " in P.prompt_block(pl, D0), P.prompt_block(pl, D0)
+assert T.describe(P._find(pl, first), "Summit", pl).endswith("(in Summit, about 1h 52m today, of the 2h 12m left; videos 1 to 5 of 6)")
 T.go_away(SID, first, NOW + timedelta(minutes=2))
 v = T.view(SID, NOW + timedelta(minutes=10))
 assert v["steps"][0]["away"] and v["steps"][0]["elapsed_s"] == 8 * 60, v["steps"][0]
@@ -103,6 +107,9 @@ txt = T.steps_text(course, t, 50)
 assert f"of {m['videos']}" in txt and "Stop after" in txt, txt
 t["done_min"] = 50
 assert "Stop after" not in T.steps_text(course, t, 50), T.steps_text(course, t, 50)
+# The rest of an item, opened by itself on the day before it is planned, isn't said to be for today.
+rest = T.item(P.load_plan(SID), first, course)
+assert rest["days"] == [{"date": "2026-12-15", "minutes": 20}] and " What is left: video 6 of 6. " in rest["how"], rest
 print("Part text:", txt)
 
 # --- Notes for the tutor -----------------------------------------------------------------------------------
@@ -111,6 +118,11 @@ assert "reopened" in T.resume_note(SID, NOW)
 exam = next(t for t in P.load_plan(SID)["tasks"] if t["kind"] == "exam")
 assert "total = 100" in T.score_ask(exam) and "the score Summit gave" in T.score_ask(exam, "Summit")
 assert T.link(course, exam)["url"].endswith("/view")
+# An address typed without https:// is one all the same; anything else never gets behind a button.
+home, unit = course["links"]["home"], course["units"][1]
+for typed, opens in (("www.x.example/a2 b", "https://www.x.example/a2 b"), ("HTTP://x.example", "HTTP://x.example"),
+                     ("javascript:x()", home), ("//summit.example", home), ("the second tab", home), (7, home), ("", home)):
+    assert T.link({**course, "units": [course["units"][0], unit | {"url": typed}]}, t)["url"] == opens, typed
 
 # A course map that doesn't name its platform: plain words instead, never another course's name.
 unnamed = {k: v for k, v in course.items() if k != "provider"}
@@ -175,10 +187,11 @@ def _watch(session_id):
 
 seen = _watch(b["session_id"])
 assert c.post(f"/api/sessions/{b['session_id']}/turn", json={"kind": "start"}).status_code == 200
-assert len(seen) == 1 and seen[0][0] == "app", seen
+assert len(seen) == 1 and seen[0][0] == "opening", seen
 assert seen[0][1].startswith("[App: the learner tapped Begin for today's study") and b["view"]["current"] in seen[0][1], seen
 del server.sessions[b["session_id"]].turn
-other = c.post("/api/sessions", json={"subject_id": SID}).json()["session_id"]
+SECOND = store.create_subject("Another Subject")["id"]  # (a subject has one session open at a time)
+other = c.post("/api/sessions", json={"subject_id": SECOND}).json()["session_id"]
 seen = _watch(other)
 assert c.post(f"/api/sessions/{other}/turn", json={"kind": "start"}).status_code == 200
 assert seen == [("start", "")], seen
@@ -245,7 +258,9 @@ async def _events(gen):
 
 full = s.messages
 s.messages = full[:4]
-assert asyncio.run(_events(s.turn("retry"))) == [{"type": "text", "text": "Take a look at the board."}]
+again = asyncio.run(_events(s.turn("retry")))
+assert again[0] == {"type": "text", "text": "Take a look at the board."}, again
+assert [(e["type"], e["id"]) for e in again[1:]] == [("board", "t1")], again  # (the page knows it by its id)
 assert len(s.messages) == 4
 s.messages = full
 s.save()

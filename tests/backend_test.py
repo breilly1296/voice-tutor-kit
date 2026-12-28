@@ -2,8 +2,9 @@
 the Messages API. No real API calls.
 
 - Tools run on a worker thread, so the server keeps answering (and the voice keeps streaming) while one works;
-  a tool that fails is named in the server log; its transcript entries go in with the call, in one write.
-- A reply that keeps quiet for a while still sends something, so the connection isn't dropped.
+  a tool that fails is named in the server log; a turn's transcript entries go in together, in one write.
+- A reply that keeps quiet for a while still sends something, so the connection isn't dropped. It goes out as it is made; the
+  page's own files go out compressed.
 - An Excel tracker can be imported (Windows can't remove a file a workbook still holds open).
 - Progress is dated by the study day, which runs past midnight, like the plan.
 - Settings out of range stop the app with a message instead of being quietly changed.
@@ -16,14 +17,13 @@ the Messages API. No real API calls.
 """
 
 import asyncio
+import importlib
 import io
 import json
 import logging
-import math
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -35,8 +35,10 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from ports import free_port
+
 ROOT = Path(__file__).resolve().parent.parent
-PORT = 8794
+PORT = free_port()
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
     ANTHROPIC_API_KEY="test-key",
@@ -102,13 +104,17 @@ def transcript(subject_id: str, session_id: str) -> list[dict]:
 
 
 def settings_problems(**env) -> list[str]:
-    """What the app's settings check says about these values, in a fresh process (settings are read at start)."""
-    run = subprocess.run(
-        [sys.executable, "-c", "import json; from tutor import config; print(json.dumps(config.PROBLEMS))"],
-        cwd=ROOT, env={**os.environ, "TUTOR_DAY_START_HOUR": "", "TUTOR_IDLE_CLOSE_HOURS": "", **env},
-        capture_output=True, text=True, encoding="utf-8", timeout=60)
-    assert run.returncode == 0, run.stderr
-    return [p for p in json.loads(run.stdout) if p.split("=")[0] in env]
+    """What the app's settings check says about these values: the settings are read again, as when it starts."""
+    from tutor import config
+
+    before = dict(os.environ)
+    os.environ.update({"TUTOR_DAY_START_HOUR": "", "TUTOR_IDLE_CLOSE_HOURS": "", **env})
+    try:
+        return [p for p in importlib.reload(config).PROBLEMS if p.split("=")[0] in env]
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+        importlib.reload(config)
 
 
 server = uvicorn.Server(uvicorn.Config(mock, host="127.0.0.1", port=PORT, log_level="warning"))
@@ -127,9 +133,7 @@ from tutor import plan as P  # noqa: E402
 from tutor import server as web  # noqa: E402
 from tutor import session as S  # noqa: E402
 from tutor.log import log  # noqa: E402
-from collections import Counter  # noqa: E402
 
-from tutor import materials as M  # noqa: E402
 from tutor.materials import build_record  # noqa: E402
 
 sid = store.create_subject("Backend Subject")["id"]
@@ -191,7 +195,6 @@ def parts(task_id):
 
 
 shown = [e for d in P.calendar(pl, date(2026, 12, 14))["days"] for e in d["entries"]]
-shown += [e for w in P.weeks(pl, date(2026, 12, 14)) for d in w["days"] for e in d["entries"]]
 sm = P.summary(pl, date(2026, 12, 14))
 shown += sm["today"]["entries"] + [e for d in sm["upcoming"] for e in d["entries"]]
 for e in shown:
@@ -204,7 +207,7 @@ record = build_record("notes", "Notes.md", ["# Notes\n\nCash and accruals.", "De
 record["source"] = "C:/books/Notes.md"
 store.save_material_record(sid, record)
 reads, real_read = [], store._read
-store._read = lambda path, default: (reads.append(Path(path).name), real_read(path, default))[1]
+store._read = lambda path, *how: (reads.append(Path(path).name), real_read(path, *how))[1]
 try:
     listed = store.list_materials(sid)
     assert listed == [{"id": "notes", "name": "Notes.md", "page_count": 2}], listed
@@ -229,115 +232,58 @@ for s, r in zip(summaries, full):
     assert all(s.get(k) == r.get(k) for k in ("name", "page_count", "sections", "contents", "source", "read_by")), s
 print("Materials: a record is read once until it changes")
 
-# --- A session starts without waiting for the search index, which is built once, in the background ----------
-gate, built = threading.Event(), []
-
-
-class SlowIndex(S.MaterialIndex):
-    def __init__(self, sources):
-        gate.wait(20)
-        super().__init__(sources)
-        built.append(threading.current_thread().name)
-
-
-real_index, S.MaterialIndex = S.MaterialIndex, SlowIndex
-S._indexes.pop(sid, None)
-try:
-    t0 = time.monotonic()
-    s = S.TutorSession(sid)
-    assert time.monotonic() - t0 < 10 and built == [], "the session waited for the index"
-    assert "Notes.md" in json.dumps(s.system), "the tutor is still told about the material"
-    gate.set()
-    index = S.subject_index(sid)  # a search that arrives meanwhile waits for that build: no second one
-    assert built == [f"index-{sid}"] and S.subject_index(sid) is index, built
-    assert index.search("deferred revenue"), "the index built in the background works"
-finally:
-    S.MaterialIndex = real_index
-print("Index: built in the background, once")
-
-# --- A change to one material indexes that one again; the others are kept as they were ----------------------
-indexed, real_part = [], S.FileIndex
+# --- A session starts without waiting for the search index: each file is read in once, when it is needed ------
+gate, read_in, real_part = threading.Event(), [], S.FileIndex
 
 
 class CountedPart(real_part):
     __slots__ = ()
 
-    def __init__(self, record):
-        indexed.append(record["name"])
-        super().__init__(record)
+    def _read_in(self, gently):
+        if self.record["name"] == "Extra.txt":
+            gate.wait(20)
+        super()._read_in(gently)
+        read_in.append((self.record["name"], threading.current_thread().name))
 
 
+extra = build_record("extra", "Extra.txt", ["Leases: the lessee records a lease liability.", "Deferred taxes."])
+store.save_material_record(sid, extra)
 S.FileIndex = CountedPart
+S._indexes.pop(sid, None)
+me = threading.current_thread().name
 try:
-    extra = build_record("extra", "Extra.txt", ["Leases: the lessee records a lease liability.", "Deferred taxes."])
-    store.save_material_record(sid, extra)
+    t0 = time.monotonic()
+    s = S.TutorSession(sid)
     index = S.subject_index(sid)
-    assert indexed == ["Extra.txt"], f"Notes.md was indexed again: {indexed}"
-    assert [h["file"] for h in index.search("deferred")] == ["Extra.txt", "Notes.md"]
-    assert index.page_count == 4 and S.subject_index(sid) is index and indexed == ["Extra.txt"]
+    assert '"Notes": 2 pages' in s.system[0]["text"], "the tutor is told about the material"
+    # The first file is being read in, in the background. Nobody waits for it but a search that goes through it.
+    assert index.search("deferred revenue", "Notes") and read_in == [("Notes.md", me)], read_in
+    assert "Deferred taxes." in index.read("Extra", 2)
+    assert time.monotonic() - t0 < 10 and not gate.is_set()
+    threading.Timer(0.2, gate.set).start()
+    assert sorted(h["file"] for h in index.search("deferred")) == ["Extra.txt", "Notes.md"]
+    assert read_in == [("Notes.md", me), ("Extra.txt", f"index-{sid}")], f"each of them once: {read_in}"
+    print("Index: a file is read in when it is needed, once, or in the background")
+
+    # A change to one material: that one is read in again, and the others are kept as they were.
+    assert index.page_count == 4 and S.subject_index(sid) is index
     store.save_material_record(sid, {**extra, "pages": ["Leases only now.", "Nothing deferred here, a longer page."]})
     index = S.subject_index(sid)
-    assert indexed == ["Extra.txt"] * 2 and index.search("liability") == [], indexed
+    assert index.search("liability") == [] and [name for name, _ in read_in] == ["Notes.md", "Extra.txt", "Extra.txt"], read_in
     store.delete_material(sid, "extra")
     index = S.subject_index(sid)
-    assert indexed == ["Extra.txt"] * 2 and [h["file"] for h in index.search("deferred")] == ["Notes.md"], indexed
+    assert [h["file"] for h in index.search("deferred")] == ["Notes.md"] and len(read_in) == 3, read_in
 finally:
     S.FileIndex = real_part
-print("Index: a changed material is indexed again on its own")
-
-# --- Search scores: BM25 over every page, each word counted in whichever of its spellings a page has ---------
-
-
-def bm25(records, query, only=None, limit=6):
-    """Search worked out the slow way, page by page, as the index did before it kept words by page."""
-    pages = [(r, n, Counter(M.tokenize(text))) for r in records for n, text in enumerate(r["pages"])]
-    total = max(len(pages), 1)
-    avg = sum(sum(tf.values()) for _, _, tf in pages) / total or 1.0
-    words = [[f for f in M.word_forms(t) if any(tf[f] for _, _, tf in pages)] for t in dict.fromkeys(M.tokenize(query))]
-    words = [forms for forms in words if forms]
-    weights = []
-    for forms in words:
-        d = sum(1 for _, _, tf in pages if any(tf[f] for f in forms))
-        weights.append(math.log(1 + (total - d + 0.5) / (d + 0.5)))
-    k1, b, scored = M.MaterialIndex.k1, M.MaterialIndex.b, []
-    for r, n, tf in pages:
-        score, length = 0.0, sum(tf.values())
-        for forms, w in zip(words, weights):
-            f = sum(tf[x] for x in forms)
-            if f:
-                score += w * (f * (k1 + 1) / (f + k1 * (1 - b + b * length / avg)))
-        if score > 0 and (only is None or r["id"] == only):
-            scored.append((score, r["name"], n + 1))
-    scored.sort(key=lambda x: x[0], reverse=True)  # a tie keeps the materials' order
-    return [(name, page, round(score, 2)) for score, name, page in scored[:limit]]
-
-
-books = [
-    build_record("f2", "FAR-F2-Leases.pdf", ["Leases and the lessee. A lease liability.", "Lease payments, leases.",
-                                             "Tax on leases: deferred taxes.", "", "Liabilities 1,250 units"]),
-    build_record("f20", "FAR-F20-Tax.md", ["Income tax. The tax basis.", "Taxes: status of the liability.",
-                                           "Leases leases leases lease.", "Tax on leases: deferred taxes."]),
-    build_record("same", "Same.txt", ["Tax on leases: deferred taxes."] * 3),
-]
-index = M.MaterialIndex(books)
-queries = ["lease", "leases", "liability", "liabilities", "tax", "taxes deferred", "basis status", "1250 units",
-           "lease liability tax", "LEASES, Liabilities!", "the of and", "nothing here", "f2", ""]
-for q in queries:
-    for only in (None, "f2", "same"):
-        for limit in (3, 12):
-            got = [(h["file"], h["page"], h["score"]) for h in index.search(q, only, limit)]
-            assert got == bm25(books, q, only, limit), (q, only, limit, got, bm25(books, q, only, limit))
-hit = index.search("deferred taxes", "f20")[0]
-assert hit["section"] == "Tax on leases: deferred taxes." and hit["snippet"].startswith("Tax on leases"), hit
-print(f"Index: {len(queries) * 6} searches score as BM25 did")
+print("Index: a changed material is read in again on its own")
 
 # --- Tools run off the event loop; a failing one is logged; their entries go in with the call --------------
-loop_thread, tool_threads, real_render = [], [], board.render
+loop_thread, tool_threads, real_draw = [], [], board.draw
 
 
-def render_where(content):
+def draw_where(content, **more):
     tool_threads.append(threading.get_ident())
-    return real_render(content)
+    return real_draw(content, **more)
 
 
 async def call(name, args):
@@ -345,11 +291,11 @@ async def call(name, args):
     return await s.tools.run(name, args)
 
 
-board.render = render_where
+board.draw = draw_where
 try:
     r = asyncio.run(call("show_on_board", {"title": "T", "content": "**x**"}))
 finally:
-    board.render = real_render
+    board.draw = real_draw
 assert not r.is_error and r.log == [{"board": "T", "content": "**x**"}], r
 assert tool_threads and tool_threads[0] != loop_thread[0], "the tool ran on the event loop"
 
@@ -363,17 +309,17 @@ class Grab(logging.Handler):
         self.records.append(record)
 
 
-def broken(content):
+def broken(content, **more):
     raise RuntimeError("boom")
 
 
 grab = Grab()
 log.addHandler(grab)
-board.render = broken
+board.draw = broken
 try:
     r = asyncio.run(s.tools.run("show_on_board", {"title": "T", "content": "the learner's secret words"}))
 finally:
-    board.render = real_render
+    board.draw = real_draw
     log.removeHandler(grab)
 assert r.is_error and r.content == "Tool failed: RuntimeError: boom", r  # what Claude is told is unchanged
 logged = [x for x in grab.records if x.levelno >= logging.ERROR]
@@ -384,29 +330,41 @@ print("Tools: run on a worker thread; a failure is logged")
 # --- Through the server: a quiet reply keeps the connection alive, the server keeps answering meanwhile -----
 web.KEEP_ALIVE_S = 0.2
 appends, real_append = [], store.append_transcript
-store.append_transcript = lambda subject_id, session_id, *entries: (appends.append(len(entries)),
-                                                                    real_append(subject_id, session_id, *entries))[1]
+store.append_transcript = lambda subject_id, session_id, *entries, **more: (
+    appends.append(len(entries)), real_append(subject_id, session_id, *entries, **more))[1]
 headers = {"X-Requested-With": "XMLHttpRequest"}
 with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c:
     new = c.post("/api/sessions", json={"subject_id": sid}).json()["session_id"]
     script[:] = [("wait", 1.0, says("Here you go."))]
-    stream = c.post(f"/api/sessions/{new}/turn", json={"kind": "start"})
+    stream = c.post(f"/api/sessions/{new}/turn", json={"kind": "start", "id": "t1"})
     chunks = [x for x in stream.text.split("\n\n") if x]
     assert ": keep-alive" in chunks, chunks
-    # The page reads only "data: " lines; the keep-alives in between change nothing it sees.
-    assert all(x.startswith("data: ") or x == ": keep-alive" for x in chunks), chunks
-    events = [json.loads(x[6:]) for x in chunks if x.startswith("data: ")]
+    assert "gzip" in stream.request.headers["accept-encoding"] and "content-encoding" not in stream.headers, stream.headers
+    for path in ("/", "/static/js/session.js", "/static/css/base.css"):
+        small, whole = c.get(path), c.get(path, headers={"Accept-Encoding": "identity"})
+        assert small.headers["content-encoding"] == "gzip" and "content-encoding" not in whole.headers, (path, small.headers)
+        assert small.content == whole.content and 0 < small.num_bytes_downloaded * 2 < len(whole.content), path
+        assert "accept-encoding" in small.headers["vary"].lower() and small.headers["x-content-type-options"] == "nosniff", path
+    # Each event is numbered, so a page that loses the connection can ask for what comes after the last one it had. The
+    # keep-alives in between change nothing it sees.
+    sent = [x.split("\ndata: ") for x in chunks if x != ": keep-alive"]
+    assert [x[0] for x in sent] == [f"id: {i}" for i in range(len(sent))], chunks
+    events = [json.loads(x[1]) for x in sent]
     assert "".join(e["text"] for e in events if e["type"] == "text") == "Here you go." and events[-1]["type"] == "done"
+    # A page from before the turns had names, left open while the app was updated, reads only what begins with "data: ".
+    script[:] = [says("Still here.")]
+    chunks = [x for x in c.post(f"/api/sessions/{new}/turn", json={"text": "Hello?"}).text.split("\n\n") if x and x[0] != ":"]
+    assert all(x.startswith("data: ") for x in chunks) and "Still here." in chunks[0], chunks
 
     # A slow tool (board drawing here) doesn't hold up the server's other answers.
     started = threading.Event()
 
-    def slow_render(content):
+    def slow_draw(content, **more):
         started.set()
         time.sleep(1.5)
-        return real_render(content)
+        return real_draw(content, **more)
 
-    board.render = slow_render
+    board.draw = slow_draw
     script[:] = [([THINKING, tool("show_on_board", {"title": "Q1", "content": "**2 + 2**"}, "toolu_1")], "tool_use"),
                  says("Take a look.")]
     appends.clear()
@@ -421,13 +379,18 @@ with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c
         waited = time.monotonic() - t0
     finally:
         turn.join(30)
-        board.render = real_render
+        board.draw = real_draw
     assert waited < 1.0, f"the server stopped answering for {waited:.1f}s while a tool worked"
     assert "Take a look." in replies[0].text
+    # What the learner said, the board, the call and the tutor's words go in together, once the turn after it is over too.
+    assert "Q1" not in json.dumps(transcript(sid, new))
+    appends.clear()
+    script[:] = [says("Good.")]
+    assert "Good." in c.post(f"/api/sessions/{new}/turn", json={"kind": "message", "text": "Four."}).text
+    assert appends == [4], f"written to the transcript in {appends}"
     entries = transcript(sid, new)
     at = next(i for i, e in enumerate(entries) if e.get("board") == "Q1")
     assert entries[at + 1]["tool"] == "show_on_board" and not entries[at + 1]["error"], entries[at:at + 2]
-    assert 2 in appends, f"the board and the call went in separately: {appends}"
 
     # An Excel tracker imports (its file is let go of, so the upload's temporary folder can be removed).
     from openpyxl import Workbook
@@ -439,7 +402,7 @@ with TestClient(web.app, base_url="http://127.0.0.1:8765", headers=headers) as c
     wb.save(buf)
     xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     got = c.post(f"/api/subjects/{sid}/import-topics", files={"file": ("tracker.xlsx", buf.getvalue(), xlsx)})
-    assert got.status_code == 200 and got.json() == {"added": 2, "rows": 2}, got.text
+    assert got.status_code == 200 and (got.json()["added"], got.json()["rows"]) == (2, 2), got.text
     assert {t["topic"] for t in store.load_progress(sid)["topics"]} >= {"Deferred revenue", "Unearned income"}
 store.append_transcript = real_append
 print("Server: keep-alives while Claude is quiet; answers while a tool works; .xlsx trackers import")

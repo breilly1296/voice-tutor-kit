@@ -1,11 +1,14 @@
-"""What a reply cost: every model run is counted, and priced at its own model's rates (no API calls).
+"""What a reply cost: every model run is counted, and priced at its own model's rates; and what was spent by day and
+month (no API calls).
 
     .venv\\Scripts\\python tests\\cost_test.py
 """
 
+import json
 import os
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -54,6 +57,13 @@ def main():
     assert close(cost.price("claude-fable-5-2", 0, 0, 1_000_000), 0.20) and close(cost.price("claude-fable-5", 0, 0, 1_000_000), 1.0)
     assert close(cost.price("claude-haiku-4-5-20251001", 1_000_000, 1_000_000), 6.0)
     assert close(cost.price("claude-opus-5-20260101", 1_000_000, 0), 5.0)
+    # The 5.6 models have their own prices (they used to be taken for the plain 5), without a fast mode; and a model
+    # nobody has entered yet isn't priced as the one its name begins with.
+    assert close(cost.price("claude-opus-5-6", 1_000_000, 1_000_000, 1_000_000, 1_000_000), 4 + 20 + 0.20 + 5)
+    assert close(cost.price("claude-sonnet-5-6", 1_000_000, 1_000_000, 1_000_000, 1_000_000), 2 + 10 + 0.10 + 2.5)
+    assert close(cost.price("claude-opus-5-6", 1000, 500, fast=True), 0.014)
+    assert close(cost.price("claude-opus-5-6-20261201", 1_000_000, 0), 4.0)
+    assert [cost.price(m, 10, 10) for m in ("claude-opus-5-7", "claude-sonnet-5-6-mini", "claude-opus-5-2026")] == [None] * 3
     # Claude Haiku 5.5 costs five times as much on a prompt over 100,000 tokens (cached tokens count).
     assert close(cost.price("claude-haiku-5-5", 100_000, 0), 0.01) and close(cost.price("claude-haiku-5-5", 1, 0, 100_000), 0.0050005)
     assert cost.price("some-future-model", 10, 10) is None and cost.price("", 10, 10) is None
@@ -120,6 +130,16 @@ def main():
     t = cost.blank()
     cost.add(t, response(i=1000, o=500, model="some-future-model"))
     assert t["input"] == 1000 and t["cost"] == 0.0 and t["unpriced"] == 1500, t
+    assert t["unpriced_models"] == ["some-future-model"], t
+    before = dict(t)  # (as the session keeps it at the start of a reply)
+    cost.add(t, response(i=1, o=1, model="another-one"))
+    assert t["unpriced_models"] == ["another-one", "some-future-model"]
+    assert before["unpriced_models"] == ["some-future-model"], "a copy made earlier stays as it was"
+    cost.add(t, response(i=100, o=10))
+    assert cost.since(before, t)["cost"] == t["cost"] and cost.since(before, t)["input"] == 101
+    priced = dict(t)
+    cost.add(t, response(i=100, o=10))
+    assert cost.since(priced, t) == {**cost.blank(), "input": 100, "output": 10, "cost": 0.0006}, cost.since(priced, t)
     # A response with no usage at all changes nothing.
     t = cost.blank()
     assert cost.add(t, NS(model="claude-opus-5-5", usage=None, content=[], stop_reason="end_turn")) == [] and t == cost.blank()
@@ -142,7 +162,97 @@ def main():
     old = TutorSession.restore(s.id)
     assert old.usage == {**cost.blank(), "input": 5, "output": 6, "cache_read": 7, "cache_write": 8}, old.usage
 
+    print("ok  every run is counted, at its own model's price; a model without one is named")
+
+
+def at(when):
+    """The app's clock at another time."""
+    from tutor import store
+    store.datetime = type("Clock", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime.fromisoformat(when))})
+
+
+def spending():
+    from tutor import store as s
+    sid = s.create_subject("Bookkeeping Basics")["id"]
+    path = s.DATA_DIR / "costs.jsonl"
+
+    def used(dollars, **more):
+        return {**cost.blank(), "input": 100, "output": 10, "cost": dollars, **more}
+
+    nothing = {"month": s.study_date().isoformat()[:7], "cost": 0, "by": {"session": 0, "scan": 0, "draft": 0}}
+    assert not path.exists() and cost.spent() == {"today": 0, "months": [nothing], "unpriced": [], "limit": None}, cost.spent()
+
+    data, s.DATA_DIR = s.DATA_DIR, s.DATA_DIR / "not there yet"
+    assert cost.fill() == 0 and cost.spent()["today"] == 0 and not s.DATA_DIR.exists()
+    s.DATA_DIR = data
+
+    # What was spent before there was such a file: in saved sessions and with the scans.
+    for session, dollars in (("20261031-200000-0001", 1.0), ("20261130-233000-0002", 2.0), ("20261201-013000-0003", 0.25)):
+        s.save_session_state(sid, session, {"usage": used(dollars)})
+    s.save_session_state(sid, "20261130-080000-0004", {"messages": []})  # nothing about costs in it
+    s.session_log_path(sid, "20261130-080000-0005").with_suffix(".state.json").write_text("{ damaged", encoding="utf-8")
+    s.save_material_record(sid, {"id": "scan", "name": "scan.pdf", "page_count": 3, "read_by": {"model": "m", "cost": 0.4},
+                                 "pages": ["a"], "added": "2026-12-02T10:00:00"})
+    s.save_material_record(sid, {"id": "book", "name": "book.pdf", "page_count": 3, "pages": ["a"]})
+    at("2026-12-05T20:00:00")
+    cost.record("session", sid, "20261201-013000-0003", used(0.05))  # that session goes on before the old costs are in
+    assert cost.fill() == 4 and cost.fill() == 0
+    three = {"today": 0.05, "unpriced": [], "limit": None, "months": [
+        {"month": "2026-12", "cost": 0.45, "by": {"session": 0.05, "scan": 0.4, "draft": 0}},
+        # The last session of November began after midnight: it belongs to the study day before.
+        {"month": "2026-11", "cost": 2.2, "by": {"session": 2.2, "scan": 0, "draft": 0}},
+        {"month": "2026-10", "cost": 1.0, "by": {"session": 1.0, "scan": 0, "draft": 0}}]}
+    assert cost.spent(3) == cost.spent(12) == three, cost.spent(3)
+    assert cost.spent(1)["months"] == three["months"][:1]
+    print("ok  the first time, what earlier sessions and scans cost is entered, once")
+
+    # How much a month may cost before they are told: the last amount counts, whatever else is entered and added up later.
+    cost.set_limit(25)
+    cost.set_limit(30.5)
+    assert cost.spent(3) == {**three, "limit": 30.5}, cost.spent(3)
+
+    # A day of replies, a scan and a draft: one line each; the next day they are added up to one line for each.
+    for _ in range(10):
+        cost.record("session", sid, "20261205-190000-0006", used(0.03))
+    cost.record("close", sid, "20261205-190000-0006", used(0.02, unpriced=700, unpriced_models=["some-future-model"]))
+    cost.record("scan", sid, "scan.pdf", used(0.5))
+    cost.record("draft", sid, "course map", used(0.123456))
+    cost.record("session", sid, "20261205-190000-0006", cost.blank())  # nothing used: nothing entered
+    with path.open("ab") as f:
+        # Changed by hand, or cut short.
+        f.write(b'{"day": "2026-12-05", "cost": "a lot"}\n{"limit": "a lot"}\n[1]\n{"day": "2026-12-05", "co')
+    lines = len(path.read_bytes().splitlines())
+    s._whole.clear()
+    now = cost.spent()
+    assert now["today"] == 0.99 and now["unpriced"] == ["some-future-model"], now
+    assert now["months"][0] == {"month": "2026-12", "cost": 1.39, "by": {"session": 0.37, "scan": 0.9, "draft": 0.12}}, now
+    at("2026-12-06T03:00:00")  # still the same study day
+    cost.record("session", sid, "20261205-190000-0006", used(0.01))
+    assert len(path.read_bytes().splitlines()) == lines + 1 and cost.spent()["today"] == 1.0
+    at("2026-12-06T09:00:00")
+    was = cost.spent()["months"]
+    cost.record("session", sid, "20261206-090000-0007", used(0.0000004))
+    entries = [json.loads(x) for x in path.read_text("utf-8").splitlines()]
+    assert len(entries) == 13 and cost.spent()["months"] == was and cost.spent()["today"] == 0, entries
+    assert cost.fill() == 0, "the mark that this has been done is kept"
+    assert cost.spent()["limit"] == 30.5
+    cost.set_limit(None)
+    assert cost.spent()["limit"] is None
+    print("ok  every reply, scan and draft is entered, and earlier days take one line each")
+
+    # It never stands in a reply's way.
+    real = s.append_lines
+    s.append_lines = lambda *_: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+    cost.record("session", sid, "20261206-090000-0007", used(0.01))
+    s.append_lines = real
+    cost.record("session", sid, "20261206-090000-0007", {"cost": "a lot"})
+    s.delete_subject(sid)
+    assert cost.spent()["months"] == was, "what was spent on a subject was spent, also when it is gone"
+    s.datetime = datetime
+    print("ok  a figure that can't be kept costs nobody a reply")
+
+
+if __name__ == "__main__":
+    spending()
+    main()
     print("Cost tests passed.")
-
-
-main()

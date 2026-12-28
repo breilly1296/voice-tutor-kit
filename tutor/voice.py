@@ -8,9 +8,11 @@ so each is ready by the time it's needed.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import AsyncIterator
+from email.utils import parsedate_to_datetime
 
 import httpx2
 
@@ -24,13 +26,35 @@ FALLBACK_MODEL = "eleven_flash_v2_5"  # if the plan can't use the chosen model
 MIN_SPEED, MAX_SPEED = 0.7, 1.2
 PREVIOUS_CHARS = 400  # how much of what came before is sent, so each sentence carries on in the same tone
 
+IN_A_ROW = 3         # so many sentences refused one after another, and it isn't the sentences...
+LEFT_OUT_FOR = 600   # ...so what was refused is left out for this many seconds, and then tried again
+
+
+class _Refusals:
+    """What ElevenLabs has said lately to something it may refuse. One odd sentence mustn't change the voice for the rest
+    of the day: a refusal is about that sentence, until there have been several in a row."""
+
+    def __init__(self) -> None:
+        self.in_a_row, self.until = 0, 0.0
+
+    def left_out(self) -> bool:
+        return time.monotonic() < self.until
+
+    def worked(self) -> None:
+        self.in_a_row = 0
+
+    def refused(self, for_sure: bool = False) -> None:
+        self.in_a_row += 1  # (not back to none when it is left out: after that, one more is enough)
+        if for_sure or self.in_a_row >= IN_A_ROW:
+            self.in_a_row, self.until = IN_A_ROW, time.monotonic() + LEFT_OUT_FOR
+
+
 _client: httpx2.AsyncClient | None = None
 _voices: tuple[float, list[dict]] = (0.0, [])
 _model = config.ELEVENLABS_MODEL
-# Set when the API rejects the optional fields, so the next requests leave them out. Only for a while: one odd
-# sentence being refused shouldn't cost the rest of the day its pacing and speed setting.
-_minimal_until = 0.0
-MINIMAL_FOR = 300
+_chosen = _Refusals()    # of that model, which the plan may not include
+_settings = _Refusals()  # of the optional settings, which not every model takes
+_SETTINGS = ("voice_settings", "speed", "previous_text", "text_normalization")
 _QUOTA_CODES = {"quota_exceeded", "insufficient_credits", "payment_required", "credits_exhausted"}
 
 
@@ -39,22 +63,26 @@ def enabled() -> bool:
 
 
 def model() -> str:
-    return _model
+    """The model in use: the chosen one, unless ElevenLabs keeps refusing it."""
+    return FALLBACK_MODEL if _chosen.left_out() else _model
 
 
 def valid_voice_id(voice_id: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voice_id or ""))
 
 
-def _new_client(key: str) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(base_url=config.ELEVENLABS_BASE_URL, headers={"xi-api-key": key},
-                              timeout=httpx2.Timeout(30.0, connect=10.0))
-
-
 def http() -> httpx2.AsyncClient:
     global _client
     if _client is None:
-        _client = _new_client(config.ELEVENLABS_API_KEY or "")
+        _client = httpx2.AsyncClient(
+            base_url=config.ELEVENLABS_BASE_URL,
+            headers={"xi-api-key": config.ELEVENLABS_API_KEY or ""},
+            # The longest silence between two pieces of a sentence. Nothing else is spoken in the meantime, so a sentence
+            # that has got stuck is given up on early.
+            timeout=httpx2.Timeout(12.0, connect=6.0),
+            # A connection is kept from one reply to the next: a new one takes a while before the first word.
+            limits=httpx2.Limits(max_connections=20, max_keepalive_connections=5, keepalive_expiry=120.0),
+        )
     return _client
 
 
@@ -86,70 +114,76 @@ def _error(resp: httpx2.Response, body: bytes) -> VoiceError:
         return VoiceError(403, code, "The ElevenLabs API key isn't allowed to do this: give it access to Text to "
                           "Speech and Voices (read) in ElevenLabs, under API keys.", message)
     if status == 401:
-        return VoiceError(401, code or "invalid_key", "ElevenLabs rejected the API key. Put a working one in "
-                          "under Settings (API keys).", message)
+        return VoiceError(401, code or "invalid_key", "ElevenLabs rejected the API key. Check ELEVENLABS_API_KEY in "
+                          ".env, then restart the server.", message)
     if status == 403:
         return VoiceError(403, code, f"ElevenLabs refused the voice request: {message}", message)
     if status == 404:
         return VoiceError(404, code or "voice_not_found", "That ElevenLabs voice wasn't found. Pick another in Settings.",
                           message)
     if status == 429:
-        wait = resp.headers.get("retry-after", "")
         return VoiceError(429, code, "ElevenLabs is busy or limiting requests (your plan's concurrency limit).", message,
-                          int(wait) if wait.isdigit() else 0)
+                          _seconds(resp.headers.get("retry-after", "")))
     if status >= 500:
         return VoiceError(status, code, f"ElevenLabs' voice service had a problem ({status}).", message)
     return VoiceError(status, code, f"ElevenLabs couldn't voice that sentence: {message}", message)
 
 
+def _seconds(wait: str) -> int:
+    """How long a retry-after header says to wait: a number of seconds, or a time of day. 0 if it says neither."""
+    try:
+        return max(0, math.ceil(float(wait)))
+    except (ValueError, OverflowError):
+        pass
+    try:
+        return max(0, math.ceil(parsedate_to_datetime(wait).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 def _describe(v: dict) -> str:
     """A few words about a voice, from ElevenLabs' labels: "American, female, young, conversational"."""
-    labels = v.get("labels") or {}
-    words = [labels.get(k, "") for k in ("accent", "gender", "age", "descriptive", "use_case")]
-    text = ", ".join(w.replace("_", " ") for w in words if w)
+    labels = v["labels"] if isinstance(v.get("labels"), dict) else {}
+    words = [labels.get(k) for k in ("accent", "gender", "age", "descriptive", "use_case")]
+    text = ", ".join(str(w).replace("_", " ") for w in words if w)
     return text or str(v.get("description") or "")[:60]
 
 
-async def check_key(key: str) -> None:
-    """Try a key that isn't in use yet: raises VoiceError unless ElevenLabs lets it list voices (the first thing
-    the app does with one)."""
-    async with _new_client(key) as c:
-        resp = await c.get("/v2/voices", params={"page_size": 1})
-    if resp.status_code != 200:
-        raise _error(resp, resp.content)
-
-
-async def use_key(key: str | None) -> None:
-    """Carry on with this key (one just put in on the page): the next request is made with it."""
-    global _client, _voices, _model, _minimal_until
-    config.ELEVENLABS_API_KEY = key or None
-    old, _client = _client, None
-    _voices, _model, _minimal_until = (0.0, []), config.ELEVENLABS_MODEL, 0.0  # another account: other voices and plan
-    if old is not None:
-        await old.aclose()
-
-
 async def list_voices() -> list[dict]:
-    """The account's voices (ElevenLabs' own and any added to it), kept for 10 minutes."""
+    """The account's voices (ElevenLabs' own and any added to it), kept for 10 minutes, or for as long as ElevenLabs
+    can't be asked again: a hiccup there is no reason to leave the tutor without a voice."""
     global _voices
     if _voices[1] and time.time() - _voices[0] < 600:
         return _voices[1]
+    try:
+        _voices = (time.time(), await _fetch_voices())
+    except (httpx2.HTTPError, VoiceError) as e:
+        if not _voices[1] or getattr(e, "status", 0) in (401, 402, 403):
+            raise
+        log.warning(f"ElevenLabs voice: the voices couldn't be listed again ({type(e).__name__}); using the earlier list")
+    return _voices[1]
+
+
+async def _fetch_voices() -> list[dict]:
     out: list[dict] = []
     params: dict = {"page_size": 100}
     for _ in range(10):
         resp = await http().get("/v2/voices", params=params)
         if resp.status_code != 200:
             raise _error(resp, resp.content)
-        data = resp.json()
-        for v in data.get("voices", []):
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise VoiceError(502, "bad_answer", "ElevenLabs' answer couldn't be read. Try again in a moment.")
+        for v in data.get("voices") or []:
             if valid_voice_id(v.get("voice_id", "")):
-                out.append({"id": v["voice_id"], "name": v.get("name") or v["voice_id"], "description": _describe(v)})
+                out.append({"id": v["voice_id"], "name": str(v.get("name") or v["voice_id"]), "description": _describe(v)})
         if not data.get("has_more") or not data.get("next_page_token"):
             break
         params["next_page_token"] = data["next_page_token"]
-    out.sort(key=lambda v: v["name"].lower())
-    _voices = (time.time(), out)
-    return out
+    return sorted(out, key=lambda v: v["name"].lower())
 
 
 def default_voice(voices: list[dict]) -> str:
@@ -171,52 +205,85 @@ def _body(text: str, model_id: str, previous_text: str, speed: float, minimal: b
     return body
 
 
+async def _send(request: httpx2.Request) -> httpx2.Response:
+    """Send a request, and once more if the connection broke before there was any answer: the one kept from the sentence
+    before may have been closed at the other end since. (Not after waiting in vain: that would double the silence.)"""
+    try:
+        return await http().send(request, stream=True)
+    except (httpx2.NetworkError, httpx2.RemoteProtocolError):
+        return await http().send(request, stream=True)
+
+
 async def stream(text: str, voice_id: str, speed: float = 1.0, previous_text: str = "") -> tuple[int, AsyncIterator[bytes]]:
     """Start one sentence's audio: its sample rate, and its samples (16-bit, little-endian, mono) as they come.
-    Raises VoiceError, before any audio, if there will be none."""
-    global _model, _minimal_until
+    Raises VoiceError, before any audio, if there will be none.
+
+    A sentence ElevenLabs refuses is tried without the optional settings, or with the fallback model, whichever the
+    refusal is about. That is for this sentence alone, unless it goes on (see _Refusals)."""
     if not valid_voice_id(voice_id):
         raise VoiceError(404, "voice_not_found", "That ElevenLabs voice wasn't found. Pick another in Settings.")
-    minimal = time.time() < _minimal_until
-    for attempt in range(3):
-        req = http().build_request("POST", f"/v1/text-to-speech/{voice_id}/stream",
-                                   params={"output_format": OUTPUT_FORMAT},
-                                   json=_body(text, _model, previous_text, speed, minimal))
-        resp = await http().send(req, stream=True)
+    model_id, settings, sure = model(), not _settings.left_out(), False
+    first_model, first_settings = model_id, settings
+    while True:
+        resp = await _send(http().build_request(
+            "POST", f"/v1/text-to-speech/{voice_id}/stream", params={"output_format": OUTPUT_FORMAT},
+            json=_body(text, model_id, previous_text, speed, minimal=not settings)))
         if resp.status_code == 200:
-            chunks = resp.aiter_bytes()
-            try:
-                first = await anext(chunks)
-                while not first:
-                    first = await anext(chunks)
-            except StopAsyncIteration:
-                await resp.aclose()
-                raise VoiceError(502, "no_audio", "ElevenLabs sent no audio for that sentence.") from None
-            except BaseException:
-                await resp.aclose()
-                raise
-
-            async def audio(r: httpx2.Response = resp, first: bytes = first) -> AsyncIterator[bytes]:
-                try:
-                    yield first
-                    async for chunk in chunks:
-                        if chunk:
-                            yield chunk
-                finally:
-                    await r.aclose()
-            return SAMPLE_RATE, audio()
-        body = await resp.aread()
-        await resp.aclose()
+            audio = await _started(resp)
+            # It was what has been left out, then, and not the sentence.
+            if model_id != first_model:
+                _chosen.refused(sure)
+            elif model_id == _model:
+                _chosen.worked()
+            if settings:
+                _settings.worked()
+            elif first_settings:
+                _settings.refused()
+            return SAMPLE_RATE, audio
+        try:
+            body = await resp.aread()
+        finally:
+            await resp.aclose()
         err = _error(resp, body)
         said = (err.code + " " + err.detail).lower()
-        if attempt < 2 and resp.status_code in (400, 403, 422) and _model != FALLBACK_MODEL and "model" in said:
-            log.warning(f"ElevenLabs voice: {_model} can't be used ({err.detail[:200]}); switching to {FALLBACK_MODEL}")
-            _model = FALLBACK_MODEL
-            continue
-        if attempt < 2 and resp.status_code in (400, 422) and not minimal:
-            log.warning(f"ElevenLabs voice: the optional settings were refused ({err.detail[:200]}); retrying without them")
-            minimal = True
-            _minimal_until = time.time() + MINIMAL_FOR
-            continue
-        raise err
-    raise VoiceError(500, "", "ElevenLabs voice request failed")
+        refused = resp.status_code in (400, 422)
+        if settings and refused and ("model" not in said or any(name in said for name in _SETTINGS)):
+            log.warning(f"ElevenLabs voice: the optional settings were refused ({err.detail[:200]}); trying without them")
+            settings = False
+        elif model_id != FALLBACK_MODEL and (refused or resp.status_code == 403) and "model" in said:
+            log.warning(f"ElevenLabs voice: {model_id} was refused ({err.detail[:200]}); trying {FALLBACK_MODEL}")
+            model_id, sure = FALLBACK_MODEL, resp.status_code == 403 or "model" in err.code.lower()
+        else:
+            raise err
+
+
+async def _started(resp: httpx2.Response) -> AsyncIterator[bytes]:
+    """The audio of an answer, once its first piece is here."""
+    pieces = resp.aiter_bytes()
+    try:
+        first = await anext(pieces)
+        while not first:
+            first = await anext(pieces)
+    except StopAsyncIteration:
+        await resp.aclose()
+        raise VoiceError(502, "no_audio", "ElevenLabs sent no audio for that sentence.") from None
+    except BaseException:
+        await resp.aclose()
+        raise
+
+    async def audio() -> AsyncIterator[bytes]:
+        sent = 0
+        try:
+            yield first
+            sent = len(first)
+            async for piece in pieces:
+                if piece:
+                    yield piece
+                    sent += len(piece)
+        except httpx2.HTTPError as e:
+            # What has come is being spoken already. The sentence ends here, and the next one is asked for.
+            log.warning(f"ElevenLabs voice: a sentence broke off after {sent / 2 / SAMPLE_RATE:.1f} seconds "
+                        f"({type(e).__name__})")
+        finally:
+            await resp.aclose()
+    return audio()

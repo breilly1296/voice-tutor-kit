@@ -1,73 +1,665 @@
-"""The whiteboard: markdown, plus drawings the tutor describes in small fenced blocks.
+"""The whiteboard: markdown, plus drawings the tutor describes in small fenced blocks (drawings.py).
 
-A fenced block whose language names a drawing (```timeline, ```taccount, ...) holds JSON, or for a few kinds
-plain lines or markdown. The server turns each into HTML or SVG here, built only from escaped text, so the
-browser never receives markup the model wrote; the one exception, a free-hand ```svg drawing, is shown as an
-<img>, where a browser runs no scripts and loads nothing. A drawing that can't be read shows as its raw text
-with a note, and render() also returns what went wrong so the tutor can fix it.
+    draw(content)            a finished board: its HTML, what couldn't be drawn, and the boxes the learner can fill in
+    draft(content)           a board still being written: every whole line so far
+    append(content, more)    the source of a board with an addition below it
+    change(content, pairs)   the source of a board with parts of it replaced, for draw(new, was=content) to show
+    GUIDE                    how the tutor is told to write all this
+
+A board is built here only from escaped text, so the browser never receives markup the model wrote.
 """
 
 from __future__ import annotations
 
-import base64
-import html
+import difflib
 import json
-import math
 import re
+import textwrap
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 
 import markdown as md
 from markdown.extensions import Extension
+from markdown.inlinepatterns import InlineProcessor, SimpleTagInlineProcessor, SubstituteTagInlineProcessor
 from markdown.treeprocessors import Treeprocessor
 
-CALLOUTS ={"rule": "Rule", "key": "Key point", "tip": "Tip", "trap": "Exam trap", "note": "Note", "example": "Example"}
-DRAWINGS = {"taccount", "entry", "calc", "timeline", "flow", "tree", "chart", "choices", "answered", "svg"}
-KINDS = DRAWINGS | set(CALLOUTS)
-
-_FENCE = re.compile(r"^(?P<fence>`{3,}|~{3,})[ \t]*(?P<kind>[A-Za-z]+)[ \t]*\n(?P<body>.*?)\n?^(?P=fence)[ \t]*$",
-                    re.M | re.S)
-_MARK = "BOARDDRAWING{}XQ"
+from .drawings import (CALLOUTS, POWER, TOKEN, BoardError, Quoted, Sheet, attrs, draw_block, esc, guess, kind_of, plain,
+                       read_json, undrawn)
 
 
-class BoardError(ValueError):
-    pass
+# How the tutor is told to write all this: the description of its show_on_board tool.
+GUIDE = """\
+Write on the whiteboard beside the conversation what is better seen than heard: problem text, numbers, working, a \
+quoted line, a picture. Few words: your voice explains. Let one board grow while the subject is the same: mode \
+"change" edits it, "append" adds below, "replace" (default) starts afresh. "changes" is a list of [old, new], old \
+copied from what you wrote, or "?2" for box 2: fill in an answer, add the next step, correct a figure. What is new \
+lights up.
+
+When the question is what something looks like, where it is, when it happens or how it moves, draw that; sentences \
+in boxes are no picture. Never show the answer on a board that asks for it.
+
+Content is markdown: headings, **bold**, lists, tables, > quotes, ==highlight==, ~~struck out~~, line breaks kept. \
+A "?" standing alone, in text, a table or a drawing, is a box the learner fills in by voice or typing; \
+?[asset|liability|equity] is one to pick from. A drawing is a fenced code block opened with its kind and, if you \
+like, a title. It holds JSON, or lines where it says so:
+- timeline: {"points":[["Mar 3","Sow"],["Mar 24","Thin out","a note"],{"at":"May \
+12","label":"Harvest","mark":true}],"spans":[{"from":"Mar 24","to":"May 12","label":"Growing"}]}. To scale \
+when the points are dates, times or numbers, so also the number line; "arrow":true on a span shows a move.
+- chart: {"type":"bar","labels":["Y1","Y2"],"series":[{"name":"Income","values":[95,"?"]}],"prefix":"$"}, or "line".
+- flow: {"steps":["Order",{"title":"Check","detail":"count them","mark":true}]}, only for steps in order; \
+"direction":"across" for a few short ones, "numbered":false for causes.
+- tree: {"q":"Paid yet?","yes":"Expense","no":{"q":"Used up?","yes":"Accrue it","no":"Wait"}}; other answers: \
+"branches":[{"label":"...","then":...}].
+- order, lines: steps in the right order; the learner sees them shuffled and orders them.
+- formula, lines: Quick ratio = (Cash + Receivables) / Current liabilities. Real fractions; ~~x~~ cancels a term, \
+// starts a remark.
+- calc: {"lines":[["Cost",900],["Less: used up",-300,"","a third"],["Left",600,"total"]]}. "bars":true draws what \
+each line adds or takes.
+- taccount: {"accounts":[{"name":"Cash","debits":[["Sales",500]],"credits":[["Rent",200]]}]}. The balance is worked \
+out; "balance":"?" asks for it.
+- entry: {"date":"Jan 5","lines":[["Cash",500,null],["Sales",null,500]],"memo":"why"}; "entries":[...] for several.
+- passage, lines: a text exactly as printed, its source as the title. Start with the first line's number to number \
+them; // starts a note beside a line.
+- choices, lines: "A. text". Tapping one answers, so only for a question they are answering now. answered: the \
+same, only shown, with [picked] and [correct] after those lines.
+- rule, key, tip, trap, note, example: a coloured box holding markdown or a drawing.
+- svg: one <svg> with a viewBox about 400 wide and a <title>, for what something looks like or where it is. Dark ink, \
+no background, words 16 or larger."""
+CLUB_GUIDE = re.sub(r"(?m)^- (?:taccount|entry): .*\n", "", GUIDE)  # a book club keeps no books
+
+
+@dataclass
+class Drawn:
+    html: str
+    problems: list[str] = field(default_factory=list)  # what couldn't be drawn or was left out, in words for the tutor
+    boxes: list[dict] = field(default_factory=list)    # {"n", "label", "options" (None: to type in)}, as they stand
+    failed: bool = False                               # whether a drawing is missing altogether
+    quoted: list[Quoted] = field(default_factory=list)  # the texts quoted on it, for checking against the materials
+    beside: list[tuple[str, str]] = field(default_factory=list)  # the rules that stand beside an open question (Sheet.rules)
+    words: int = 0                                     # how many it has, but for a problem's own text (see _count_words)
+
+
+def draw(content: str, *, first_box: int = 1, was: str = "") -> Drawn:
+    """A board as HTML. first_box: the number of its first box, for an addition to a board that has some already. was: the
+    board before a change. What is new carries a mark then (data-new), and a box that was there before says which number it
+    had (data-was), so that the page can keep what the learner typed into it."""
+    s, content, was = Sheet(), _source(content), _source(was)
+    before = _numbers_before(was, content, first_box) if was else None
+    out, boxes = _boxes_in_place(_blocks(content, s), s, first_box, before)
+    if was:
+        out = _mark_new(out, draw(was).html)
+    return Drawn(out, s.problems, boxes, s.failed, s.quoted, s.rules if boxes or s.choosing else [], _count_words(out))
+
+
+def _count_words(drawn: str) -> int:
+    """How many words a board has, without those that can be a problem's own text and have to stand there whole: passages,
+    quotations, tables, and answer choices with the question above them (as far up as the last line across)."""
+    drawn = re.sub(r'<(table|blockquote)\b.*?</\1>|<span class="sr-only">.*?</span>', " ", drawn, flags=re.S)
+    *asked, rest = re.split(r'<figure class="viz choices.*?</figure>', drawn, flags=re.S)
+    text = re.sub(r"<[^>]*>", " ", " ".join([*(part.rpartition("<hr")[0] for part in asked), rest]))
+    return sum(any(map(str.isalpha, word)) for word in text.split())
 
 
 def render(text: str) -> tuple[str, list[str]]:
-    """Markdown with drawings -> (HTML, problems). Problems name each drawing that couldn't be drawn."""
-    drawings: list[str] = []
-    problems: list[str] = []
-
-    def take(m: re.Match) -> str:
-        kind = m.group("kind").lower()
-        if kind not in KINDS:
-            return m.group(0)  # an ordinary code block (```python and so on)
-        body = m.group("body")
-        try:
-            out = _render_one(kind, body)
-        except Exception as e:  # noqa: BLE001 - whatever is wrong with one drawing, the rest of the board still shows
-            # Data of the wrong shape (a number where a list belongs, say) surfaces as a TypeError or similar
-            # from deep inside a drawing; the tutor gets the same kind of note either way and can fix it.
-            why = str(e) if isinstance(e, BoardError) else f"its data isn't in the expected form ({type(e).__name__}: {e})"
-            problems.append(f"{kind}: {why}")
-            out = (f'<div class="viz-error">Couldn\'t draw this {html.escape(kind)}: {html.escape(why)}</div>'
-                   f"<pre><code>{html.escape(body)}</code></pre>")
-        drawings.append(out)
-        return f"\n\n{_MARK.format(len(drawings) - 1)}\n\n"
-
-    text = _FENCE.sub(take, text or "")
-    out = _markdown(text)
-    for i, d in enumerate(drawings):
-        token = _MARK.format(i)
-        out = out.replace(f"<p>{token}</p>", d).replace(token, d)
-    return out, problems
+    board = draw(text)
+    return board.html, board.problems
 
 
 def render_html(text: str) -> str:
-    return render(text)[0]
+    return draw(text).html
 
 
+# ---------------------------------------------------------------------------------------------- a board being written
+
+_SAID = {"taccount": "T-accounts", "entry": "a journal entry", "calc": "the working", "timeline": "a timeline",
+         "flow": "the steps", "tree": "a decision tree", "chart": "a chart", "choices": "the choices",
+         "answered": "the choices", "order": "steps to put in order", "svg": "a picture"}
+_PENDING = "drafting\ue005"  # the kind of a block that stands for a drawing still on its way: no tutor can write it
+
+
+def draft(content: str, *, first_box: int = 1) -> str:
+    """A board part-way through being written, as HTML: every whole line so far, and a placeholder where a drawing is still
+    on its way (half of its data can't be drawn). What is finished comes out the same in every draft."""
+    lines = _source(content).split("\n")
+    opened: list[tuple[int, str, str]] = []
+    for i, line in enumerate(lines):
+        _follow(opened, line, i)
+    start, _, kind = opened[-1] if opened else (0, "", "")
+    if kind in _SAID:
+        lines[start:] = [f"```{_PENDING}{kind}", "```"]
+    elif kind in ("formula", "passage") and not any(line.strip() for line in lines[start + 1:]):
+        del lines[start:]  # these are shown line by line, and there is none yet
+    elif not opened or kind in CALLOUTS:
+        # A table is only a table once the line under its headings is there: until then it would show as bars.
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines and lines[-1].lstrip().startswith("|") and not (len(lines) > 1 and lines[-2].lstrip().startswith("|")):
+            lines.pop()
+    s = Sheet()
+    return _boxes_in_place(_blocks("\n".join(lines), s), s, first_box)[0]
+
+
+# ---------------------------------------------------------------------------------------------- changing a board
+
+def append(content: str, more: str) -> str:
+    """The board's source with more below it, and the rule between them that the page draws between two parts. A block that
+    was never closed ends there, or it would take in what follows."""
+    more = _source(more)
+    if not content.strip():
+        return more
+    lines = _source(content).rstrip().split("\n")
+    opened: list[tuple[int, str, str]] = []
+    for i, line in enumerate(lines):
+        _follow(opened, line, i)
+    rule = [] if more.lstrip().startswith("---") else ["---", ""]
+    return "\n".join([*lines, *(marks for _, marks, _ in reversed(opened)), "", *rule, more])
+
+
+def change(content: str, changes: list) -> tuple[str, list[str]]:
+    """The board's source with [old, new] pairs replaced, and what couldn't be, in words for the tutor.
+
+    An old text is copied from the board, or is "?2" for the box numbered 2. All are looked up on the board as it was
+    before any was replaced, so the numbers are the ones the learner sees. Those that are found are replaced even if others
+    aren't."""
+    content, problems, spots = _source(content), [], []
+    boxes = None
+    for pair in _as_list(changes) or [None]:
+        if isinstance(pair, dict):
+            pair = [pair.get("old"), pair.get("new")]
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not str(pair[0] or "").strip():
+            problems.append("changes is a list of pairs, [[old text, new text], ...]")
+            continue
+        old, new = (_unmarked(str("" if x is None else x)) for x in pair)
+        if m := re.fullmatch(r"\s*\?\s*(\d*)\s*", old):
+            boxes = _box_places(content) if boxes is None else boxes
+            n = int(m[1] or 1)
+            if not m[1] and len(boxes) > 1:
+                problems.append(f"the board has {len(boxes)} boxes: say which, as in ?2")
+            elif not 1 <= n <= len(boxes):
+                problems.append(f"there is no box {n}: the board has {len(boxes) or 'none'}")
+            elif isinstance(boxes[n - 1], str):
+                problems.append(f"box {n} ({boxes[n - 1]}) isn't a ? in what you wrote: change the words of its block")
+            else:
+                spots.append((*_fill(content, *boxes[n - 1], new), old))
+            continue
+        at = [(m.start(), m.end()) for m in re.finditer(re.escape(old), content)]
+        if not at:  # the same words, with other spaces or stars between them
+            loose = r"[*\s]+".join(map(re.escape, re.split(r"[*\s]+", old.strip(" *\n"))))
+            at = [(m.start(), m.end()) for m in re.finditer(rf"\**{loose}\**", content) if m[0].count("**") % 2 == 0]
+        if len(at) == 1:
+            spots.append((*at[0], new, old))
+        elif at:
+            problems.append(f"“{_short(old)}” is on the board {len(at)} times: copy more of what stands round it")
+        else:
+            near = _nearest(old, content)
+            problems.append(f"“{_short(old)}” is not on the board" + (f"; the nearest line is: {near}" if near else ""))
+    end = len(content) + 1
+    for start, stop, new, old in sorted(spots, reverse=True):
+        if stop > end:
+            problems.append(f"“{_short(old)}” was not replaced, because another change takes in the same place")
+            continue
+        content, end = content[:start] + new + content[stop:], start
+    return content, problems
+
+
+def _as_list(changes) -> list:
+    """The changes, also where a single one has no list round it, or where they come as text or as {old: new}."""
+    if isinstance(changes, str):
+        try:
+            changes = read_json(changes)[0]
+        except BoardError:
+            return []
+    if isinstance(changes, dict):
+        return [changes] if "old" in changes else list(changes.items())
+    if not isinstance(changes, list):
+        return []
+    return [changes] if len(changes) == 2 and all(isinstance(x, str) for x in changes) else changes
+
+
+def _short(text: str) -> str:
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _nearest(old: str, content: str) -> str:
+    """The line that has most of this text in it, for the tutor to copy from."""
+    def shared(line: str) -> int:
+        same = difflib.SequenceMatcher(None, old, line, autojunk=False).get_matching_blocks()
+        return sum(m.size for m in same if m.size > 2)
+
+    line = max((line.strip() for line in content.splitlines()), key=shared, default="")
+    return line if shared(line) > len(old) / 2 else ""
+
+
+def _box_places(content: str) -> list[tuple[int, int, bool] | str]:
+    """Where each box of a board stands in its source, in the order of their numbers, and whether that is inside JSON; or its
+    name, if it isn't written as a "?" there (those of steps to put in order)."""
+    marks = list(re.finditer(r"\?+|_{3,}", content))
+    tagged, last = [], 0
+    for i, m in enumerate(marks):
+        tagged += [content[last:m.end()], f"\ue002{i}\ue003"]
+        last = m.end()
+    s = Sheet()
+    out = _blocks("".join(tagged) + content[last:], s)
+    places = []
+    for m in TOKEN.finditer(re.sub(r"<[^>]*>", "", out)):
+        box = s.boxes[int(m[1])]
+        if box.tag is None:
+            places.append(box.label)
+            continue
+        start, end = marks[box.tag].span()
+        if pick := re.compile(r"\[[^\[\]\n]*\|[^\[\]\n]*\]").match(content, end):
+            end = pick.end()
+        # In JSON: the last fence above it is followed by { or [ (which a closing one never is).
+        _, fence, body = ("\n" + content[:start]).rpartition("\n```")
+        places.append((start, end, bool(fence) and re.match(r"[^\n]*\n\s*[{\[]", body) is not None))
+    return places
+
+
+def _numbers_before(was: str, content: str, first: int) -> dict[int, int]:
+    """For each box of a changed board that was on it before the change: the number it has now, and the one it had."""
+    def key(place):
+        return place if isinstance(place, str) else place[0]
+
+    words = [[(m.start(), m[0]) for m in re.finditer(r"\?+|_{3,}|[^\s?_]+|_", text)] for text in (was, content)]
+    same = difflib.SequenceMatcher(None, *([word for _, word in side] for side in words), autojunk=False)
+    moved = {words[1][j + k][0]: words[0][i + k][0] for i, j, size in same.get_matching_blocks() for k in range(size)}
+    old = {key(place): n for n, place in enumerate(_box_places(was), first)}
+    now = [(n, key(place)) for n, place in enumerate(_box_places(content), first)]
+    return {n: old[at] for n, k in now if (at := moved.get(k, k if isinstance(k, str) else None)) in old}
+
+
+def _fill(content: str, start: int, end: int, in_json: bool, new: str) -> tuple[int, int, str]:
+    """The place of a box and what goes there, without a second $ or % beside the one the board has already."""
+    new = new.strip()
+    if new[:1] in tuple("$£€¥") and content[:start].rstrip()[-1:] == new[:1]:
+        new = new[1:].lstrip()
+    if new.endswith("%") and content[end:].lstrip()[:1] == "%":
+        new = new[:-1].rstrip()
+    if not in_json:
+        return start, end, new
+    if content[start - 1] == content[end:end + 1] == '"' and re.fullmatch(r"-?[1-9]\d*(?:\.\d+)?", new):
+        return start - 1, end + 1, new  # "?" becomes 600 and not "600", so that it is written like the figures beside it
+    return start, end, json.dumps(new, ensure_ascii=False)[1:-1]
+
+
+# ---------------------------------------------------------------------------------------------- what is new
+
+_HTML = re.compile(r"<(?P<end>/?)(?P<tag>\w+)(?P<attrs>[^>]*)>|[^<]+")
+_PIECE = re.compile(r"^(?:td|th|li|p|h[1-6]|img|figcaption|button)\b"
+                    r'|class="(?:fm-line|ch-col|ch-row|tr-q|ta-bal|ta-name|choice|co-h)\b')
+_VOID = {"br", "hr", "img", "input", "path", "wbr"}
+
+
+def _pieces(out: str) -> list[list]:
+    """The smallest parts of a board that a change shows in (a cell, a point, a line of a formula), each as [where its tag
+    ends, what it says]. What stands in a part of a part (a list in a list) belongs to the inner one."""
+    pieces, opened = [], []  # opened: the tags we are inside of, each with its piece, or that of the tag round it
+    for m in _HTML.finditer(out):
+        inside = opened[-1][1] if opened else None
+        if not m["tag"]:
+            said = m[0]
+        elif m["end"]:
+            opened.pop()
+            continue
+        else:
+            named = re.search(r' (?:name|data-tip|src)="([^"]*)"', m["attrs"])  # a box, a chart's column, a picture
+            said = re.sub(r" \(\d of \d\)$", "", named[1]) if named else ""
+            if _PIECE.search(m["tag"] + m["attrs"]):
+                inside = [m.end() - 1, ""]
+                pieces.append(inside)
+            if m["tag"] not in _VOID:
+                opened.append((m["tag"], inside))
+        if inside:
+            inside[1] += said
+    return pieces
+
+
+def _mark_new(out: str, was: str) -> str:
+    """The board with data-new on every part that wasn't there before; or as it is, if most of the old board is gone: most
+    of its parts and, as a short board may be a single one, most of its words."""
+    def compared(a: list[str], b: list[str]) -> tuple[difflib.SequenceMatcher, bool]:
+        same = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        return same, sum(block.size for block in same.get_matching_blocks()) < len(a) / 2
+
+    old, new = [said for _, said in _pieces(was)], _pieces(out)
+    same, gone = compared(old, [said for _, said in new])
+    if gone and compared(" ".join(old).split(), " ".join(said for _, said in new).split())[1]:
+        return out
+    fresh = [new[j] for op, _, _, start, end in same.get_opcodes() if op != "equal" for j in range(start, end)]
+    for at, said in reversed(fresh):
+        if said.strip():
+            out = f"{out[:at]} data-new{out[at:]}"
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- blocks
+
+_FENCE = re.compile(r"[ \t]*(?P<marks>`{3,}|~{3,})[ \t]*(?P<info>[^`\n]*)")
+# $$a = b$$ on a line of its own: a formula; and what is LaTeX among words
+_TEX_LINE = re.compile(r"\s*(?:\$\$.+\$\$|\\\[.+\\\]|\$(?:\\\$|[^$])*\\[a-z](?:\\\$|[^$])*\$)\s*")
+_TEX_WORDS = re.compile(r"\\(?:frac|sqrt|times|text|cdot)\b|(?<![\w$`])\$[A-Za-z\\][^$\n]*\$(?!\w)|\\\(.+?\\\)")
+_FOREIGN = {"mermaid", "dot", "graphviz", "plantuml", "vega", "tikz"}  # languages for drawings this board doesn't speak
+_CODE = {"", "json", "js", "javascript", "python", "py", "yaml"}       # a list or an object under one of these is code
+
+
+def _unmarked(content: str) -> str:
+    """The tutor's text without the private-use characters that mark boxes and indents here, with a blank that was written
+    \\_\\_\\_ as one, and without the ids by which it knows the ideas in the notebook, "(idea-2)". (Those on the review list
+    stay: an (r1) can as well be the first of two interest rates.)"""
+    text = re.sub("[\x00-\x08\x0b-\x1f\ue000-\ue005]", "", (content or "").replace("\r\n", "\n"))
+    text = re.sub(r"(?<![ \t])[ \t]*[(\[]idea-\d+(?:(?:, ?|,? and )idea-\d+)*[)\]]", "", text)
+    return re.sub(r"(?<![\w\\])(?:\\_){3,}(?![\w\\])", lambda m: m[0].replace("\\", ""), text)
+
+
+def _source(content: str) -> str:
+    """A whole board as the tutor wrote it, unmarked, and with a fence round a picture that was written without one."""
+    text = _unmarked(content)
+    if "<svg" not in text:
+        return text
+    opened: list[tuple[int, str, str]] = []
+    out, bare = [], False
+    for i, line in enumerate(text.split("\n")):
+        _follow(opened, line, i)
+        if not bare and re.match(r"\s*<svg(?:\s+[\w:-]+\s*=|\s*$)", line) and (not opened or opened[-1][2] in CALLOUTS):
+            out.append("```svg")
+            bare = True
+        out.append(line)
+        if bare and "</svg>" in line:
+            out.append("```")
+            bare = False
+    return "\n".join(out)
+
+
+def title(text) -> str:
+    """A board's title as it is shown; "" for what isn't one."""
+    return _unmarked(text).strip() if isinstance(text, str) else ""
+
+
+def _follow(opened: list[tuple[int, str, str]], line: str, i: int) -> None:
+    """Keeps the list of blocks that are open, innermost last, as (line, marks, kind), up to date with line `i`. A coloured
+    box may hold other blocks. Any other drawing that was never closed ends where the next block begins."""
+    m = _FENCE.fullmatch(line)
+    if not m:
+        return
+    kind = _PENDING if m["info"].startswith(_PENDING) else kind_of(m["info"])[0]
+    if opened and not m["info"].strip() and m["marks"].startswith(opened[-1][1]):
+        opened.pop()
+        return
+    if opened and opened[-1][2] not in CALLOUTS:
+        if not kind or not opened[-1][2]:
+            return  # a line of code that happens to look like a fence
+        opened.pop()
+    opened.append((i, m["marks"], kind))
+
+
+def _blocks(text: str, s: Sheet, depth: int = 0) -> str:
+    """Markdown with drawings between, as HTML in which the boxes are still tokens. depth: the coloured boxes round it."""
+    lines, words, out, i = text.split("\n"), [], [], 0
+
+    def say() -> None:
+        if any(line.strip() for line in words):
+            out.append(_markdown("\n".join(words), s))
+        words.clear()
+
+    while i < len(lines):
+        fence = _FENCE.fullmatch(lines[i])
+        if not fence and not _TEX_LINE.fullmatch(lines[i]):
+            words.append(lines[i])
+            i += 1
+            continue
+        say()
+        if not fence:
+            out.append(draw_block("formula", "", "", lines[i], s)[0])
+            i += 1
+            continue
+        opened: list[tuple[int, str, str]] = []
+        start, end = i, len(lines)
+        for i in range(start, len(lines)):
+            _follow(opened, lines[i], i)
+            if not opened or opened[0][0] != start:
+                end = i
+                break
+        i = end if opened else end + 1
+        drawn, rest = _block(fence["info"].strip(), textwrap.dedent("\n".join(lines[start + 1:end])), s, depth)
+        out.append(drawn)
+        if rest:
+            words += [rest, ""]
+    say()
+    return "\n".join(out)
+
+
+def _block(info: str, body: str, s: Sheet, depth: int) -> tuple[str, str]:
+    """One fenced block as HTML, and any words that stood after its data."""
+    if info.startswith(_PENDING):
+        return f'<div class="viz drafting">Drawing {_SAID[info.removeprefix(_PENDING)]}…</div>', ""
+    kind, name, title = kind_of(info)
+    if kind in CALLOUTS:
+        s.kinds[kind] += 1
+        if not title:  # ```definition and ```hint keep their own word for a heading
+            word = re.sub(r"[\W_]+", " ", name).strip()
+            usual = word.replace(" ", "").lower() in (kind, "keypoint", "watchout", "examtrap")
+            title = CALLOUTS[kind] if usual else word.capitalize()
+        asked = len(s.boxes) + s.choosing
+        inside = _blocks(body, s, depth + 1) if depth < 3 else _markdown(body, s)
+        asks = len(s.boxes) + s.choosing > asked or re.search(r"\?\W*$", body)
+        if kind in ("rule", "key", "tip", "trap") and name.lower() != "hint" and not asks:
+            s.rules.append((kind, body))
+        head = f'<div class="co-h">{s.words(title)}</div>'
+        return f'<div class="viz callout {kind}" data-key="{kind}-{s.kinds[kind]}" role="note">{head}{inside}</div>', ""
+    word = info.split()[0].lower() if info else ""
+    if not kind and body.lstrip().startswith(("{", "[")):
+        try:
+            data = read_json(body)[0]
+        except BoardError:
+            data = None
+        kind = guess(data)
+        if not kind and data is not None and word not in _CODE:
+            s.report(f"“{word}” is not a kind of drawing here, so only its words are shown")
+            s.failed = True
+            return undrawn(data, s), ""
+    if kind:
+        return draw_block(kind, name, title, body, s)
+    if word in _FOREIGN:
+        s.report(f"{word} can't be drawn here: use one of the board's own drawings")
+        s.failed = True
+        in_boxes = re.findall(r"[\[({|\"]([^\[\](){}|\"\n]+)[\])}|\"]", body)
+        return undrawn("\n".join(in_boxes), s), ""
+    return f"<pre><code>{esc(body)}</code></pre>", ""
+
+
+def _boxes_in_place(out: str, s: Sheet, first: int, before: dict[int, int] | None = None) -> tuple[str, list[dict]]:
+    """Every box as an input with its number and name, numbered as they stand on the board; and the list of them. before: the
+    numbers they had on the board this one was changed from."""
+    boxes: list[dict] = []
+
+    def put(m: re.Match) -> str:
+        if m[0][0] == "<":
+            return TOKEN.sub("?", m[0])  # inside a tag (the name of something) it is only a question mark
+        if m[1] is None:
+            return f'<span class="{"yes" if m[0] in "✓✔" else "no"}">{m[0]}</span>'
+        b, n = s.boxes[int(m[1])], first + len(boxes)
+        boxes.append({"n": n, "label": b.label, "options": b.options})
+        named = attrs(data_box=n, data_was=(before or {}).get(n), name=b.label,
+                      aria_label=f"Box {n}: {b.label}" if b.label else f"Box {n}")
+        if b.options:
+            options = "".join(f"<option>{esc(option)}</option>" for option in b.options)
+            look, entry = "box choose", f'<select class="blank"{named}><option value="">Pick one</option>{options}</select>'
+        else:
+            look = "box wide" if b.wide else "box"
+            entry = f'<input class="blank"{named} autocomplete="off" spellcheck="false">'
+        return f'<span class="{look}" data-n="{n}">{entry}</span>'
+
+    return re.sub("<[^>]*>|\ue000(\\d+)\ue001|[✓✔✗✘]", put, out), boxes
+
+
+# ---------------------------------------------------------------------------------------------- markdown
+
+_ITEM = re.compile(r"( *)([-*•]|\d{1,2}[.)])\s+(?=\S)")
+_RULE = re.compile(r"(?:-\s*){3,}|(?:\*\s*){3,}|={3,}")
+_DIVIDER = re.compile(r"\|?(?:\s*:?-+:?\s*\|)*\s*:?-+:?\s*\|?")  # | --- | ---: |
+_CELL = re.compile("\\\\.|`[^`]*`|\\?(?:\ue002\\d+\ue003)?\\[[^\\[\\]]*\\]|\\([^()\\s|]+\\|[^()\\s|]+\\)|.")
 _LINK_SCHEMES = {"http", "https", "mailto"}
+
+
+def _markdown(text: str, s: Sheet) -> str:
+    if _TEX_WORDS.search(text):
+        s.report("LaTeX isn't read among words: put the formula in a formula block, in plain words")
+    text = re.sub(r"(?m)^((?:[ \t]*>){3})[ \t>]+", r"\1 ", text)  # a quotation in a quotation in a quotation is deep enough
+    out = md.markdown(_tidy(text, s), extensions=["tables", "sane_lists", "nl2br", _BoardMarkdown()])
+    # Each table scrolls in a box of its own, so that a wide one doesn't take the words round it along. (All text is
+    # escaped: a <table> here is the real thing.)
+    out = out.replace("<table>", '<div class="scroll"><table>').replace("</table>", "</table></div>")
+    return out.replace("\ue004", "&emsp;")
+
+
+def _quotation(text: str) -> Quoted:
+    """What stands after a ">", read as a quotation: its lines, without those of a list or a table; and where they are from,
+    if the last one says so ("— The Ferryman, line 12") or ends by saying it ("(line 12)")."""
+    lines = [plain(x) for x in text.split("\n") if x.strip() and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#+\s|[|>])", x)]
+    m = re.match(r"(|.*\s)(?:(?:[—–]|--?(?=\s))\s*([^—–]+)|\(([^()]+)\))$", lines[-1]) if lines else None
+    if not m:
+        return Quoted(lines, passage=False)
+    said, source = m[1].strip(), m[2] or m[3]
+    named = not said or re.search(r"\d", source) or source.lstrip("\"“‘'")[:1].isupper()  # (or it is a part of the line)
+    return Quoted([*lines[:-1], said], source if named else "", passage=False)
+
+
+def _tidy(text: str, s: Sheet) -> str:
+    """The same markdown as Python-Markdown wants it, read the way a person reads it: a table or a list may stand straight
+    under a line of words, two spaces nest a list, --- under words is a rule and not a heading, a line keeps its indent. And
+    every "?" that stands on its own becomes a box."""
+    text = re.sub(r"(?m)^(\s*(?:(?:[-*+]|\d+[.)])\s+)?)#(?=\s+of\s)", r"\1\\#", text)  # (# of units sold is no heading)
+    lines, out, i = text.expandtabs(4).split("\n"), [], 0
+    levels: list[tuple[int, bool]] = []  # the lists the line is in: (indent, whether it is numbered)
+    above = ""                           # the words before, which name a box that has a line to itself
+    sums = False                         # these lines are + and = under each other, so a - is a minus and not a bullet
+    more = False                         # these lines are a second paragraph of an item, which would take in the next one
+
+    def apart() -> None:
+        if out and out[-1].strip():
+            out.append("")
+
+    def asked(said: str, by_itself: bool = True) -> str:
+        """A line with its boxes. One that no word names goes by the line itself (3 × 4 = ?), or, if the line says nothing
+        else, by what is above it."""
+        own = by_itself and re.search(r"\w", re.sub(r"\?(?:\[[^\]]*\])?|__+", "", said))
+        return s.ask(said, otherwise=plain(said) if own else above, wide=True)
+
+    while i < len(lines):
+        line, said = lines[i], lines[i].strip()
+        fresh = not out or not out[-1].strip()
+        if not said:
+            out.append("")
+            i += 1
+            continue
+        if fresh:
+            run = lines[i:next((k for k in range(i, len(lines)) if not lines[k].strip()), len(lines))]
+            sums = any(re.match(r"\s*[+=×÷]\s", x) for x in run)
+        rows = _table_size(lines, i)
+        if rows or said.startswith(">") or _RULE.fullmatch(said):
+            apart()
+            levels = []
+            if rows:
+                out += _table(lines[i:i + rows], s)
+            elif said.startswith(">"):
+                rows = next((k for k in range(i, len(lines)) if lines[k].lstrip()[:1] != ">"), len(lines)) - i
+                quoted, boxes = "\n".join(re.sub(r"^\s*> ?", "", x) for x in lines[i:i + rows]), len(s.boxes)
+                out += ["> " + x for x in _tidy(quoted, s).split("\n")]
+                if len(s.boxes) == boxes:  # (with a gap in it to fill, it isn't as it is printed)
+                    s.quoted.append(_quotation(quoted))
+            else:
+                rows = 1
+                out.append("---")
+            out.append("")
+            i += rows
+            continue
+        i += 1
+        if m := re.match(r"(#{1,6})\s+(?=\S)|(#{2,6})(?=[^\W\d_])", said):  # (#1 in a race is no heading)
+            apart()
+            above, levels = plain(said[m.end():]), []
+            out += [f"{m[1] or m[2]} {s.ask(said[m.end():])}", ""]
+            continue
+        indent = len(line) - len(line.lstrip())
+        if (m := _ITEM.match(line)) and not (sums and not m[2][0].isdigit()):
+            if more:
+                apart()
+                more = False
+            _nest(levels, indent, m[2][0].isdigit(), out, apart)
+            words = re.sub(r"^\[([ xX])\]\s", lambda b: "☐ " if b[1] == " " else "☑ ", line[m.end():].strip())
+            mark = m[2][:-1] + "." if m[2][0].isdigit() else "-"
+            out.append("    " * (len(levels) - 1) + f"{mark} {asked(words)}")
+            continue
+        if levels and indent < 2:  # words back at the margin after a list are a new paragraph
+            apart()
+            levels = []
+        more = bool(levels) and (fresh or more)
+        start = "    " * len(levels) if levels else "\ue004" * min(indent // 2, 20)
+        said = re.sub(r"^([-*+#])(?=\s|#*\S)", r"\\\1", said) if re.match(r"[-*+]\s|#", said) else said
+        goes_on = re.match(r"\\?[=+×÷−-]", said)  # "= 200 × 5%" is still about what is above it
+        above = above.split(" = ")[0] if goes_on else above
+        out.append(start + asked(re.sub(r"(?<=\d)\*(?=\d)", r"\\*", said), not goes_on))
+        above = above if goes_on else plain(said)
+    return "\n".join(out)
+
+
+def _nest(levels: list[tuple[int, bool]], indent: int, numbered: bool, out: list[str], apart) -> None:
+    """Brings `levels` to where an item with this indent belongs. Bullets under a numbered item are its own, indented or
+    not."""
+    if not levels:
+        apart()
+    while len(levels) > 1 and indent <= levels[-1][0] - 2:
+        levels.pop()
+    if not levels or indent >= levels[-1][0] + 2:
+        levels.append((indent, numbered))
+    elif levels[-1][1] != numbered:
+        same = [k for k, (at, kind) in enumerate(levels) if kind == numbered and abs(at - indent) < 2]
+        if same:
+            del levels[same[-1] + 1:]
+        elif numbered:  # a numbered list after bullets, at the same depth
+            apart()
+            levels[-1] = (indent, True)
+        else:
+            levels.append((indent, False))
+
+
+def _table_size(lines: list[str], i: int) -> int:
+    """How many lines from this one on are a table: headings over a divider, or two rows or more with a bar at both ends."""
+    below = lines[i + 1].strip() if i + 1 < len(lines) else ""
+    if "|" in lines[i] and "|" in below + lines[i][:1] and "-" in below and _DIVIDER.fullmatch(below):
+        return next((k for k in range(i + 2, len(lines)) if "|" not in lines[k]), len(lines)) - i
+    barred = next((k for k in range(i, len(lines)) if not re.fullmatch(r"\|.*\|", lines[k].strip())), len(lines)) - i
+    return barred if barred > 1 else 0
+
+
+def _table(rows: list[str], s: Sheet) -> list[str]:
+    """A table with as many headings as its longest row has cells (none is lost), and its boxes named by row and column."""
+    cells = [_cells(row) for row in rows]
+    divider = cells.pop(1) if _DIVIDER.fullmatch(rows[1].strip()) else []
+    width = max(map(len, cells))
+    head, *body = [row + [""] * (width - len(row)) for row in cells]
+    head = [s.ask(h, otherwise=f"heading of column {k}") for k, h in enumerate(head, 1)]
+    names = [plain(h) for h in head]
+    out = [head, [d if _DIVIDER.fullmatch(d) else "---" for d in divider + ["---"] * (width - len(divider))]]
+    for row in body:
+        first = plain(row[0])
+        known = [", ".join(x for x in (first if k else "", name) if x and x != "?") or first for k, name in enumerate(names)]
+        out.append([s.ask(cell, name) for cell, name in zip(row, known)])
+    # A bar that belongs to a cell is written \|, but in code just as it is.
+    out = [[re.sub(r"(`[^`]*`)|(?<!\\)\|", lambda m: m[1].replace("\\|", "|") if m[1] else "\\|", cell) for cell in row]
+           for row in out]
+    return ["| " + " | ".join(row) + " |" for row in out]
+
+
+def _cells(row: str) -> list[str]:
+    """A table's row cut at its bars, but not at one in code, in ?[this|that], in P(A|B), or behind a backslash."""
+    cells = [""]
+    for m in _CELL.finditer(row.strip()):
+        if m[0] == "|":
+            cells.append("")
+        else:
+            cells[-1] += m[0]
+    cells = [c.strip() for c in cells]
+    return cells[not cells[0]:len(cells) - (len(cells) > 1 and not cells[-1])]
 
 
 class _SafeLinks(Treeprocessor):
@@ -99,589 +691,62 @@ class _SafeLinks(Treeprocessor):
                     parent[i] = note
 
 
-_NUMBER = re.compile(r"[(\-−–+]?\s*[$£€¥]?\s*\d[\d,.\s]*%?\s*\)?")
-_BLANK = {"", "-", "–", "—", "nil"}
+_AMOUNT = re.compile(r"[~≈]?\s*[(\-−–+]?\s*[$£€¥]?\s*\d[\d,.\s]*[%xKMB]?\s*\)?\s*[FU]?[*†✓✔✗✘\s]*")
+# Says neither that a column holds amounts nor that it doesn't.
+_NOTHING = re.compile("(?:\ue000\\d+\ue001|[-–—✓✔✗✘$£€¥%()\\s]|nil|n/a)*", re.I)
+_NAMING = re.compile(r"#|(?:no|id|q|row|line|step|level|page|year|chapter|question|exhibit|week|day|month)s?\.?", re.I)
 
 
-class _NumberColumns(Treeprocessor):
+class _Tables(Treeprocessor):
     """A table's column of amounts is marked "num" (right-aligned, digits lined up); words stay left-aligned.
 
-    A column counts as amounts when every filled cell under its heading is a number, so an account-name
-    column beside a column of figures still reads from the left, on a phone as anywhere else.
+    A column counts as amounts when every filled cell under its heading is a number, whatever boxes and ticks stand between.
+    The first column names the rows, and years and question numbers are names too. Headings that are all empty are left out.
     """
 
     def run(self, root):
         for table in root.iter("table"):
             rows = [list(tr) for tr in table.iter("tr")]
-            body = [r for r in rows if r and r[0].tag == "td"]
-            for col in range(max((len(r) for r in rows), default=0)):
+            head, body = ["".join(cell.itertext()).strip() for cell in rows[0]], rows[1:]
+            amounts, open_ = [], []
+            for col in range(1, len(head)):
                 cells = ["".join(r[col].itertext()).strip() for r in body if col < len(r)]
-                filled = [c for c in cells if c.lower() not in _BLANK]
-                if filled and all(_NUMBER.fullmatch(c) for c in filled):
-                    for r in rows:
-                        if col < len(r):
-                            r[col].set("class", "num")
+                filled = [c for c in cells if not _NOTHING.fullmatch(c)]
+                if not filled:
+                    open_.append(col)
+                elif (all(_AMOUNT.fullmatch(c) for c in filled) and not _NAMING.fullmatch(head[col])
+                      and not all(re.fullmatch(r"1[5-9]\d\d|20\d\d", c) for c in filled)):
+                    amounts.append(col)
+            for col in amounts + (open_ if amounts else []):  # (a column of boxes only goes along with its neighbours)
+                for r in rows:
+                    if col < len(r):
+                        r[col].set("class", "num")
+            if not any(head):
+                table.remove(table.find("thead"))
+
+
+class _Power(InlineProcessor):
+    def handleMatch(self, m, data):
+        e = ET.Element("sup")
+        e.text = m[1] or m[2] or m[3]
+        return e, m.start(0), m.end(0)
 
 
 class _BoardMarkdown(Extension):
     def extendMarkdown(self, m):
         # Outside drawings the board shows markdown only: with these two off, any HTML tag in the text is
-        # shown as the characters it was written with, wherever it appears (code blocks included).
+        # shown as the characters it was written with, wherever it appears. A few harmless ones come back below.
         m.preprocessors.deregister("html_block")
         m.inlinePatterns.deregister("html")
         m.inlinePatterns.deregister("automail")
+        # Indented lines are not code here, words over --- are not a heading, and "[1]: ..." doesn't vanish.
+        for name in ("code", "setextheader", "reference"):
+            m.parser.blockprocessors.deregister(name)
+        m.ESCAPED_CHARS += ["$", "~", "=", "|", "?", "%", "&", "/", "^"]
+        m.inlinePatterns.register(SubstituteTagInlineProcessor(r"<br\s*/?>", "br"), "br", 65)
+        m.inlinePatterns.register(_Power(POWER, m), "power", 64)
+        for i, (pattern, tag) in enumerate(((r"(~~)(?=\S)(.+?)(?<=\S)~~", "del"), (r"(==)(?=\S)(.+?)(?<=\S)==", "mark"),
+                                            (r"(<sub>)(.+?)</sub>", "sub"), (r"(<sup>)(.+?)</sup>", "sup"))):
+            m.inlinePatterns.register(SimpleTagInlineProcessor(pattern, tag), tag, 66 + i)
         m.treeprocessors.register(_SafeLinks(m), "safe_links", 5)  # after "inline" has made the links
-        m.treeprocessors.register(_NumberColumns(m), "number_columns", 4)
-
-
-def _markdown(text: str) -> str:
-    return md.markdown(text, extensions=["tables", "fenced_code", "sane_lists", _BoardMarkdown()])
-
-
-def _render_one(kind: str, body: str) -> str:
-    if kind in CALLOUTS:
-        return f'<div class="viz callout {kind}"><div class="co-h">{CALLOUTS[kind]}</div>{_markdown(body)}</div>'
-    if kind == "svg":
-        return _svg_drawing(body)
-    if kind == "choices" and not body.lstrip().startswith(("{", "[")):
-        return _choices(_choice_lines(body))
-    if kind == "answered":
-        return _choices(_choice_lines(body), answered=True)
-    data = _json(body)
-    return {"taccount": _taccounts, "entry": _entries, "calc": _calc, "timeline": _timeline, "flow": _flow,
-            "tree": _tree, "chart": _chart, "choices": _choices}[kind](data)
-
-
-def _json(body: str):
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError:
-        relaxed = re.sub(r",\s*([}\]])", r"\1", body)  # trailing commas
-        try:
-            return json.loads(relaxed)
-        except json.JSONDecodeError as e:
-            raise BoardError(f"not valid JSON ({e.msg} at line {e.lineno}, column {e.colno})") from None
-
-
-# ---------------------------------------------------------------------------------------------- text helpers
-
-esc = html.escape
-
-
-def inline(s) -> str:
-    """Plain text with **bold** and *italics*."""
-    s = esc("" if s is None else str(s))
-    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-    return re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", s)
-
-
-BLANKS = {"?", "??", "???", "_", "__", "___", "____", "...", "…"}
-
-
-def number(v) -> float | None:
-    """A figure as a number, if it is one: 12000, "12,000", "$12,000", "(500)"."""
-    if isinstance(v, bool) or v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return float(v) if math.isfinite(v) else None
-    s = str(v).strip().replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
-    neg = s.startswith("(") and s.endswith(")")
-    s = s.strip("()").replace("−", "-").replace("–", "-")
-    try:
-        f = float(s)
-    except ValueError:
-        return None
-    if not math.isfinite(f):  # "inf" and "nan" are not figures anyone can chart or add up
-        return None
-    return -f if neg else f
-
-
-def figure(v, prefix: str = "") -> str:
-    """A figure for a column of amounts: thousands separators, negatives in brackets, ? as a box to fill."""
-    if v is None or (isinstance(v, str) and not v.strip()):
-        return ""
-    if isinstance(v, str) and v.strip() in BLANKS:
-        return '<span class="blank" title="For you to work out">?</span>'
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-        a = abs(v)
-        s = f"{a:,.0f}" if float(a).is_integer() else f"{a:,.2f}"
-        s = prefix + s
-        return esc(f"({s})" if v < 0 else s)
-    return inline(v)
-
-
-def fmt_total(v: float, prefix: str = "") -> str:
-    return figure(int(v) if float(v).is_integer() else round(v, 2), prefix)
-
-
-def _list(d, *keys, required=True) -> list:
-    for k in keys:
-        if isinstance(d, dict) and k in d:
-            v = d[k]
-            if not isinstance(v, list):
-                raise BoardError(f'"{k}" should be a list')
-            return v
-    if required:
-        raise BoardError("needs " + " or ".join(f'"{k}"' for k in keys))
-    return []
-
-
-def _pair(item, what: str) -> tuple[str, object]:
-    """[label, amount], {"label":, "amount":}, or a bare amount."""
-    if isinstance(item, dict):
-        return str(item.get("label") or item.get("name") or ""), item.get("amount", item.get("value"))
-    if isinstance(item, (list, tuple)):
-        if len(item) == 1:
-            return "", item[0]
-        if len(item) >= 2:
-            return str(item[0] if item[0] is not None else ""), item[1]
-        raise BoardError(f"empty {what}")
-    return "", item
-
-
-# ---------------------------------------------------------------------------------------------- T-accounts
-
-def _taccounts(d) -> str:
-    accounts = d if isinstance(d, list) else _list(d, "accounts", required=False) or [d]
-    if not accounts or len(accounts) > 8:
-        raise BoardError("give 1 to 8 accounts")
-    prefix = str(d.get("prefix", "")) if isinstance(d, dict) else ""
-    return '<div class="viz taccts">' + "".join(_taccount(a, prefix) for a in accounts) + "</div>"
-
-
-def _taccount(a, prefix: str) -> str:
-    if not isinstance(a, dict):
-        raise BoardError('each account is an object with "name", "debits" and "credits"')
-    name = a.get("name") or a.get("title") or ""
-    dr = [_pair(x, "debit") for x in _list(a, "debits", "debit", "dr", required=False)]
-    cr = [_pair(x, "credit") for x in _list(a, "credits", "credit", "cr", required=False)]
-    prefix = str(a.get("prefix", prefix))
-
-    def side(rows):
-        return "".join(f'<div class="ta-row"><span class="l">{inline(l)}</span><span class="a">{figure(v, prefix)}</span></div>'
-                       for l, v in rows)
-
-    bal = ""
-    show = a.get("balance", True)
-    nums = [number(v) for _, v in dr + cr]
-    if show is not False and (dr or cr) and all(n is not None for n in nums):
-        diff = sum(number(v) for _, v in dr) - sum(number(v) for _, v in cr)
-        label = esc(show if isinstance(show, str) else "Bal.")
-        cell = f'<div class="ta-row"><span class="l">{label}</span><span class="a">{fmt_total(abs(diff), prefix)}</span></div>'
-        bal = (f'<div class="ta-bal"><div>{cell if diff >= 0 else ""}</div><div>{cell if diff < 0 else ""}</div></div>')
-    return (f'<div class="tacct"><div class="ta-name">{inline(name)}</div>'
-            f'<div class="ta-body"><div class="ta-side">{side(dr)}</div><div class="ta-side">{side(cr)}</div></div>{bal}</div>')
-
-
-# ---------------------------------------------------------------------------------------------- journal entries
-
-def _entries(d) -> str:
-    entries = d if isinstance(d, list) and d and isinstance(d[0], dict) else _list(d, "entries", required=False) or [d]
-    if len(entries) > 12:
-        raise BoardError("at most 12 entries on one board")
-    prefix = str(d.get("prefix", "")) if isinstance(d, dict) else ""
-    rows = []
-    has_date = any(isinstance(e, dict) and e.get("date") for e in entries)
-    cols = 4 if has_date else 3
-    for e in entries:
-        if not isinstance(e, dict):
-            raise BoardError('each entry is an object with "lines"')
-        lines = _list(e, "lines")
-        if not lines:
-            raise BoardError("an entry has no lines")
-        dsum = csum = 0.0
-        exact = True
-        for i, line in enumerate(lines):
-            if isinstance(line, dict):
-                acct, debit, credit = line.get("account", ""), line.get("debit"), line.get("credit")
-            elif isinstance(line, (list, tuple)) and 1 <= len(line) <= 3:
-                acct, debit, credit = (list(line) + [None, None])[:3]
-            else:
-                raise BoardError('each line is ["Account", debit, credit]; leave the other side null')
-            is_credit = _filled(credit) and not _filled(debit)
-            for v, which in ((debit, "d"), (credit, "c")):
-                if _filled(v):
-                    n = number(v)
-                    if n is None:
-                        exact = False
-                    elif which == "d":
-                        dsum += n
-                    else:
-                        csum += n
-            date = f'<td class="je-date">{inline(e.get("date", "")) if i == 0 else ""}</td>' if has_date else ""
-            acct_html = '<span class="blank wide">?</span>' if str(acct).strip() in BLANKS else inline(acct)
-            rows.append(f'<tr>{date}<td class="je-acct{" cr" if is_credit else ""}">{acct_html}</td>'
-                        f'<td class="num">{figure(debit, prefix)}</td><td class="num">{figure(credit, prefix)}</td></tr>')
-        if e.get("memo"):
-            rows.append(f'<tr class="je-memo">{"<td></td>" if has_date else ""}<td colspan="3">{inline(e["memo"])}</td></tr>')
-        if exact and abs(dsum - csum) > 0.005:
-            rows.append(f'<tr class="je-off"><td colspan="{cols}">Debits {fmt_total(dsum, prefix)} and credits '
-                        f'{fmt_total(csum, prefix)} don\'t balance.</td></tr>')
-        rows.append(f'<tr class="je-gap"><td colspan="{cols}"></td></tr>')
-    head = (("<th>Date</th>" if has_date else "") + '<th>Account</th><th class="num">Debit</th><th class="num">Credit</th>')
-    return f'<table class="viz je"><thead><tr>{head}</tr></thead><tbody>{"".join(rows[:-1])}</tbody></table>'
-
-
-def _filled(v) -> bool:
-    return v is not None and not (isinstance(v, str) and not v.strip())
-
-
-# ---------------------------------------------------------------------------------------------- calculations
-
-STYLES = {"total", "final", "sub", "note"}
-
-
-def _calc(d) -> str:
-    lines = d if isinstance(d, list) else _list(d, "lines", "steps")
-    if not lines or len(lines) > 40:
-        raise BoardError("give 1 to 40 lines")
-    prefix = str(d.get("prefix", "")) if isinstance(d, dict) else ""
-    rows = []
-    for line in lines:
-        style = ""
-        if isinstance(line, dict):
-            label, amount, style = line.get("label", ""), line.get("amount", line.get("value")), line.get("style", "")
-        elif isinstance(line, (list, tuple)) and line:
-            label, amount = (list(line) + [None])[:2]
-            style = line[2] if len(line) > 2 else ""
-        elif isinstance(line, str):
-            label, amount = line, None
-        else:
-            raise BoardError('each line is ["Label", amount] or ["Label", amount, "total"]')
-        style = str(style or "").lower()
-        if style and style not in STYLES:
-            raise BoardError(f'unknown line style "{style}" (use total or final)')
-        rows.append(f'<tr class="{style}"><td>{inline(label)}</td><td class="num">{figure(amount, prefix)}</td></tr>')
-    return f'<table class="viz calc"><tbody>{"".join(rows)}</tbody></table>'
-
-
-# ---------------------------------------------------------------------------------------------- timelines
-
-def _timeline(d) -> str:
-    raw = d if isinstance(d, list) else _list(d, "points", "events")
-    if not 2 <= len(raw) <= 12:
-        raise BoardError("give 2 to 12 points")
-    pts = []
-    for p in raw:
-        if isinstance(p, dict):
-            pts.append((str(p.get("at") or p.get("date") or ""), str(p.get("label") or ""), str(p.get("note") or ""),
-                        bool(p.get("mark") or p.get("highlight"))))
-        elif isinstance(p, (list, tuple)) and p:
-            pts.append((str(p[0]), str(p[1]) if len(p) > 1 else "", str(p[2]) if len(p) > 2 else "", False))
-        else:
-            pts.append((str(p), "", "", False))
-    n = len(pts)
-
-    def where(v, what):
-        if isinstance(v, bool):
-            raise BoardError(f'span "{what}" should be a point number from 0')
-        if isinstance(v, (int, float)) and 0 <= int(v) < n:
-            return int(v)
-        for i, p in enumerate(pts):
-            if isinstance(v, str) and v.strip().lower() in (p[0].lower(), p[1].lower()):
-                return i
-        raise BoardError(f'span "{what}" is {v!r}: use a point number from 0 to {n - 1}')
-
-    spans = []
-    for s in (_list(d, "spans", "periods", required=False) if isinstance(d, dict) else []):
-        if not isinstance(s, dict):
-            raise BoardError('each span is {"from": 0, "to": 1, "label": "..."}')
-        a, b = sorted((where(s.get("from"), "from"), where(s.get("to"), "to")))
-        if a == b:
-            raise BoardError("a span needs two different points")
-        spans.append((a, b, str(s.get("label") or "")))
-    cells = "".join(
-        f'<div class="tl-pt{" mark" if mark else ""}"><div class="tl-at">{inline(at)}</div><div class="tl-dot"></div>'
-        f'<div class="tl-label">{inline(label)}</div>{f"<div class=tl-note>{inline(note)}</div>" if note else ""}</div>'
-        for at, label, note, mark in pts)
-    bars = "".join(
-        f'<div class="tl-span" style="margin-left:{(a + .5) / n * 100:.3f}%;width:{(b - a) / n * 100:.3f}%">'
-        f"<span>{inline(label)}</span></div>" for a, b, label in spans)
-    return (f'<div class="viz tl" style="--n:{n};min-width:{n * 92}px">'
-            f'<div class="tl-pts" style="grid-template-columns:repeat({n},minmax(0,1fr))">{cells}</div>'
-            f'{f"<div class=tl-spans>{bars}</div>" if bars else ""}</div>')
-
-
-# ---------------------------------------------------------------------------------------------- flows
-
-def _flow(d) -> str:
-    steps = d if isinstance(d, list) else _list(d, "steps")
-    if not 1 <= len(steps) <= 12:
-        raise BoardError("give 1 to 12 steps")
-    across = isinstance(d, dict) and str(d.get("direction", "down")).lower() in ("across", "right", "horizontal")
-    numbered = not isinstance(d, dict) or d.get("numbered", True) is not False
-    items = []
-    for i, s in enumerate(steps, 1):
-        if isinstance(s, dict):
-            title, detail, mark = s.get("title") or s.get("label") or "", s.get("detail") or "", bool(s.get("mark"))
-        else:
-            title, detail, mark = s, "", False
-        n = f'<span class="fl-n">{i}</span>' if numbered else ""
-        det = f'<div class="fl-d">{inline(detail)}</div>' if detail else ""
-        items.append(f'<li class="fl-step{" mark" if mark else ""}">{n}<div class="fl-t"><b>{inline(title)}</b>{det}</div></li>')
-    return f'<ol class="viz flow{" across" if across else ""}">{"".join(items)}</ol>'
-
-
-# ---------------------------------------------------------------------------------------------- decision trees
-
-def _tree(d) -> str:
-    count = [0]
-
-    def node(n, depth):
-        count[0] += 1
-        if count[0] > 40 or depth > 8:
-            raise BoardError("the tree is too big: at most 40 boxes, 8 levels deep")
-        if isinstance(n, str):
-            return ("leaf", n)
-        if not isinstance(n, dict):
-            raise BoardError("each part of the tree is a question object or an outcome string")
-        if "q" not in n and "question" not in n:
-            outcome = n.get("result") or n.get("outcome") or n.get("answer")
-            if outcome is None:
-                raise BoardError('a question needs "q"; an outcome is a string')
-            return ("leaf", str(outcome))
-        branches = []
-        for key, label in (("yes", "Yes"), ("no", "No")):
-            if key in n:
-                branches.append((label, node(n[key], depth + 1)))
-        for b in n.get("branches") or []:
-            if not isinstance(b, dict) or "then" not in b:
-                raise BoardError('each branch is {"label": "...", "then": ...}')
-            branches.append((str(b.get("label") or ""), node(b["then"], depth + 1)))
-        if not branches:
-            raise BoardError('a question needs "yes"/"no" or "branches"')
-        return ("q", str(n.get("q") or n.get("question")), branches)
-
-    def draw(t) -> str:
-        if t[0] == "leaf":
-            return f'<div class="tr-leaf">{inline(t[1])}</div>'
-        _, q, branches = t
-        outs = "".join(f'<div class="tr-out"><span class="tr-lab">{inline(lab)}</span><span class="tr-arrow">→</span>'
-                       f'<span class="tr-leaf">{inline(sub[1])}</span></div>'
-                       for lab, sub in branches if sub[0] == "leaf")
-        subs = "".join(f'<div class="tr-sub"><div class="tr-edge"><span class="tr-lab">{inline(lab)}</span></div>{draw(sub)}</div>'
-                       for lab, sub in branches if sub[0] == "q")
-        return (f'<div class="tr-node"><div class="tr-row"><div class="tr-q">{inline(q)}</div>'
-                f'{f"<div class=tr-outs>{outs}</div>" if outs else ""}</div>{f"<div class=tr-subs>{subs}</div>" if subs else ""}</div>')
-
-    return f'<div class="viz tree">{draw(node(d, 0))}</div>'
-
-
-# ---------------------------------------------------------------------------------------------- answer choices
-
-def _choice_lines(body: str) -> list:
-    out = []
-    for line in body.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r"^\(?([A-Ha-h])[.):]\s+(.*)$", line)
-        out.append([m.group(1).upper(), m.group(2)] if m else line)
-    return out
-
-
-_ANSWER_MARK = re.compile(r"\s*\[(picked|correct)\]", re.I)
-
-
-def _choices(d, answered: bool = False) -> str:
-    """Answer choices. Tappable buttons for a question being answered now; for one already answered (answered),
-    the same list shown but not tappable, with the learner's answer and the right one marked."""
-    opts = d if isinstance(d, list) else _list(d, "options", "choices")
-    if not 2 <= len(opts) <= 8:
-        raise BoardError("give 2 to 8 options")
-    items = []
-    for i, o in enumerate(opts):
-        letter = "ABCDEFGH"[i]
-        if isinstance(o, dict):
-            letter, text = str(o.get("letter") or letter), o.get("text", "")
-        elif isinstance(o, (list, tuple)) and len(o) == 2:
-            letter, text = str(o[0]), o[1]
-        else:
-            text = o
-        letter = esc(letter.strip()[:2] or "ABCDEFGH"[i])
-        if not answered:
-            items.append(f'<button type="button" class="choice" data-choice="{letter}"><span class="ch-l">{letter}</span>'
-                         f'<span class="ch-t">{inline(text)}</span></button>')
-            continue
-        marks = {m.lower() for m in _ANSWER_MARK.findall(str(text))}
-        text = _ANSWER_MARK.sub("", str(text)).strip()
-        tags = "".join(f'<span class="ch-tag {m}">{"your answer" if m == "picked" else "correct"}</span>'
-                       for m in ("picked", "correct") if m in marks)
-        cls = " ".join(["choice"] + sorted(marks))
-        items.append(f'<div class="{cls}"><span class="ch-l">{letter}</span><span class="ch-t">{inline(text)}</span>'
-                     f'{tags}</div>')
-    return f'<div class="viz choices{" answered" if answered else ""}">{"".join(items)}</div>'
-
-
-# ---------------------------------------------------------------------------------------------- charts
-
-def _nice_ticks(lo: float, hi: float, count: int = 5) -> list[float]:
-    if hi == lo:
-        hi = lo + 1
-    raw = (hi - lo) / count
-    mag = 10 ** math.floor(math.log10(raw))
-    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
-    start = math.floor(lo / step) * step
-    ticks, v = [], start
-    while v < hi - 1e-9 * step:
-        ticks.append(v)
-        v += step
-    ticks.append(v)
-    return [round(t, 10) for t in ticks]
-
-
-def _short(v: float, prefix: str, suffix: str) -> str:
-    a = abs(v)
-    for div, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if a >= div:
-            s = f"{a / div:,.1f}".rstrip("0").rstrip(".") + unit
-            break
-    else:
-        s = f"{a:,.0f}" if float(a).is_integer() else f"{a:,.2f}"
-    return ("−" if v < 0 else "") + prefix + s + suffix
-
-
-def _full(v: float, prefix: str, suffix: str) -> str:
-    a = abs(v)
-    s = f"{a:,.0f}" if float(a).is_integer() else f"{a:,.2f}"
-    return ("−" if v < 0 else "") + prefix + s + suffix
-
-
-def _bar_path(x: float, y0: float, w: float, y1: float, r: float = 4) -> str:
-    """A bar from the baseline y0 to y1, with its data end (away from the baseline) rounded."""
-    h = abs(y1 - y0)
-    r = min(r, w / 2, h)
-    if y1 <= y0:  # grows up
-        return (f"M{x:.2f},{y0:.2f}V{y1 + r:.2f}Q{x:.2f},{y1:.2f} {x + r:.2f},{y1:.2f}H{x + w - r:.2f}"
-                f"Q{x + w:.2f},{y1:.2f} {x + w:.2f},{y1 + r:.2f}V{y0:.2f}Z")
-    return (f"M{x:.2f},{y0:.2f}V{y1 - r:.2f}Q{x:.2f},{y1:.2f} {x + r:.2f},{y1:.2f}H{x + w - r:.2f}"
-            f"Q{x + w:.2f},{y1:.2f} {x + w:.2f},{y1 - r:.2f}V{y0:.2f}Z")
-
-
-def _chart(d) -> str:
-    if not isinstance(d, dict):
-        raise BoardError('a chart is an object with "labels" and "series"')
-    kind = str(d.get("type", "bar")).lower()
-    if kind not in ("bar", "line"):
-        raise BoardError('"type" is "bar" or "line"')
-    labels = [str(x) for x in _list(d, "labels", "categories")]
-    if not 1 <= len(labels) <= 24:
-        raise BoardError("give 1 to 24 labels")
-    if "series" in d:
-        series = d["series"]
-        if not isinstance(series, list) or not series:
-            raise BoardError('"series" is a list of {"name", "values"}')
-    else:
-        series = [{"name": d.get("name", ""), "values": _list(d, "values")}]
-    if len(series) > 4:
-        raise BoardError("at most 4 series on one chart; split it into two charts")
-    prefix, suffix = str(d.get("prefix", "")), str(d.get("suffix", ""))
-    data = []
-    for s in series:
-        if not isinstance(s, dict):
-            raise BoardError('each series is {"name": "...", "values": [...]}')
-        vals = s.get("values")
-        if not isinstance(vals, list) or len(vals) != len(labels):
-            raise BoardError(f"series {s.get('name', '')!r} needs one value per label ({len(labels)})")
-        nums = [number(v) for v in vals]
-        data.append((str(s.get("name") or ""), nums))
-    present = [v for _, vs in data for v in vs if v is not None]
-    if not present:
-        raise BoardError("no numbers to plot")
-
-    W, H = 560, 300
-    left, right, top, bottom = 64, 16, 14, 40
-    pw, ph = W - left - right, H - top - bottom
-    lo, hi = min(0.0, *present), max(0.0, *present)
-    if kind == "line" and d.get("zero") is not True:
-        # Bars must start at zero; a line shows change, so it spans the data unless asked to start at zero.
-        lo, hi = min(present), max(present)
-        if lo == hi:
-            lo, hi = lo - abs(lo) * .1 - 1, hi + abs(hi) * .1 + 1
-    ticks = _nice_ticks(lo, hi)
-    lo, hi = ticks[0], ticks[-1]
-
-    def y(v):
-        return top + ph - (v - lo) / (hi - lo) * ph
-
-    out = [f'<svg class="chart-svg" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(d.get("title") or "Chart")}">']
-    for t in ticks:  # recessive grid and ticks
-        out.append(f'<line class="grid" x1="{left}" x2="{W - right}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>')
-        out.append(f'<text class="tick" x="{left - 8}" y="{y(t) + 4:.1f}" text-anchor="end">{esc(_short(t, prefix, suffix))}</text>')
-    base = y(0 if lo <= 0 <= hi else lo)
-    n = len(labels)
-    band = pw / n
-    every = max(1, math.ceil(n / 12))  # thin the category labels when there are many
-    for i, lab in enumerate(labels):
-        if i % every == 0:
-            out.append(f'<text class="tick" x="{left + band * (i + .5):.1f}" y="{H - bottom + 18}" text-anchor="middle">'
-                       f"{esc(lab[:14])}</text>")
-    if kind == "bar":
-        k = len(data)
-        group = band * 0.72
-        gap = 2
-        bw = (group - gap * (k - 1)) / k
-        for si, (name, vals) in enumerate(data):
-            for i, v in enumerate(vals):
-                if v is None:
-                    continue
-                x = left + band * i + (band - group) / 2 + si * (bw + gap)
-                tip = f"{labels[i]}{' · ' + name if name else ''}: {_full(v, prefix, suffix)}"
-                out.append(f'<path class="mark s{si + 1}" d="{_bar_path(x, base, bw, y(v))}"><title>{esc(tip)}</title></path>')
-    else:
-        for si, (name, vals) in enumerate(data):
-            pts = [(left + band * (i + .5), y(v), v, i) for i, v in enumerate(vals) if v is not None]
-            if len(pts) > 1:
-                path = "M" + "L".join(f"{px:.1f},{py:.1f}" for px, py, _, _ in pts)
-                out.append(f'<path class="line s{si + 1}" d="{path}"/>')
-            for px, py, v, i in pts:
-                tip = f"{labels[i]}{' · ' + name if name else ''}: {_full(v, prefix, suffix)}"
-                out.append(f'<circle class="dot s{si + 1}" cx="{px:.1f}" cy="{py:.1f}" r="4"><title>{esc(tip)}</title></circle>')
-    out.append(f'<line class="axis" x1="{left}" x2="{W - right}" y1="{base:.1f}" y2="{base:.1f}"/>')
-    out.append("</svg>")
-
-    legend = ""
-    if len(data) > 1:
-        legend = '<div class="chart-legend">' + "".join(
-            f'<span><i class="key s{i + 1}"></i>{esc(name or f"Series {i + 1}")}</span>' for i, (name, _) in enumerate(data)) + "</div>"
-    title = f'<div class="chart-title">{inline(d["title"])}</div>' if d.get("title") else ""
-    head = "".join(f"<th class=num>{esc(name or 'Value')}</th>" for name, _ in data)
-    body = "".join(f"<tr><td>{esc(lab)}</td>" + "".join(
-        f'<td class="num">{esc(_full(vs[i], prefix, suffix)) if vs[i] is not None else ""}</td>' for _, vs in data) + "</tr>"
-                   for i, lab in enumerate(labels))
-    table = f'<details class="chart-table"><summary>Show the numbers</summary><table><tr><th></th>{head}</tr>{body}</table></details>'
-    return f'<figure class="viz chart">{title}{legend}<div class="chart-box">{"".join(out)}</div>{table}</figure>'
-
-
-# ---------------------------------------------------------------------------------------------- free-hand SVG
-
-SVG_NS = "http://www.w3.org/2000/svg"
-
-
-def _svg_drawing(body: str) -> str:
-    src = body.strip()
-    if len(src) > 150_000:
-        raise BoardError("the drawing is too large (keep it under 150,000 characters)")
-    if not src.startswith("<svg") and "<svg" in src:
-        src = src[src.index("<svg"):]
-    if not src.startswith("<svg"):
-        raise BoardError("an svg block holds one <svg>…</svg> document")
-    if re.search(r"<!(DOCTYPE|ENTITY)", src, re.I):
-        raise BoardError("no DOCTYPE or entities in a drawing")
-    head = src[:src.index(">") + 1] if ">" in src else src
-    if "xmlns=" not in head:
-        src = src.replace("<svg", f'<svg xmlns="{SVG_NS}"', 1)
-    if "font-family" not in head:  # an image doesn't inherit the page's font; without this, text comes out in Times
-        src = src.replace("<svg", '<svg font-family="Segoe UI, system-ui, -apple-system, sans-serif"', 1)
-    try:
-        root = ET.fromstring(src)
-    except ET.ParseError as e:
-        raise BoardError(f"the SVG isn't well-formed ({e})") from None
-    if not root.tag.endswith("svg"):
-        raise BoardError("the outer element must be <svg>")
-    if root.get("viewBox") is None and not (root.get("width") and root.get("height")):
-        raise BoardError("give the <svg> a viewBox, e.g. viewBox=\"0 0 600 300\"")
-    title = next((el.text for el in root.iter() if el.tag.endswith("title") and el.text), "Drawing")
-    # Shown as an image: the browser runs no scripts in it and fetches nothing it links to.
-    data = base64.b64encode(src.encode("utf-8")).decode("ascii")
-    return f'<figure class="viz drawing"><img alt="{esc(title.strip()[:200])}" src="data:image/svg+xml;base64,{data}"></figure>'
+        m.treeprocessors.register(_Tables(m), "tables", 4)

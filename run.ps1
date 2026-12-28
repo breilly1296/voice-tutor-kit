@@ -1,45 +1,32 @@
-# Start the tutor and open it in the browser. ("Start Voice Tutor.bat" runs this when it is double-clicked.)
+# Start the tutor and open it in the browser.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-
-# The first time, and whenever requirements.txt has changed (a newer copy of the app), what the app needs is
-# installed into a folder of its own here (.venv), which touches nothing else on the computer.
-if (-not (Test-Path ".venv\Scripts\python.exe")) {
-    # Python 3.10 or newer: "py" is the launcher python.org's installer adds, "python" is there if its
-    # "Add python.exe to PATH" box was ticked. (Without Python, Windows answers "python" with a pointer to the
-    # Microsoft Store, which is not a Python.)
-    $python = $null
-    foreach ($try in @(@("py", "-3"), @("python"), @("python3"))) {
-        try {
-            $rest = @($try | Select-Object -Skip 1)
-            $new = & $try[0] @rest -c "import sys; print(sys.version_info >= (3, 10))" 2>$null
-            if ("$new".Trim() -eq "True") { $python = $try; break }
-        } catch { }
+$python = ".\.venv\Scripts\python.exe"
+$new = -not (Test-Path $python)
+if ($new) {
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+        throw "Python isn't installed, or this window can't find it. Get Python 3.13 from python.org, then run this again."
     }
-    if (-not $python) {
-        Write-Host ""
-        Write-Host "Voice Tutor needs Python (3.10 or newer), and didn't find it on this computer." -ForegroundColor Yellow
-        Write-Host "  1. Download it from https://www.python.org/downloads/ and run the installer."
-        Write-Host "  2. On the installer's first screen, tick 'Add python.exe to PATH', then press Install Now."
-        Write-Host "  3. Start Voice Tutor again."
-        exit 1
-    }
-    Write-Host "Setting up Voice Tutor (once): this takes a minute or two."
-    $rest = @($python | Select-Object -Skip 1)
-    & $python[0] @rest -m venv .venv
-    if ($LASTEXITCODE -ne 0) { throw "Python couldn't make the app's folder (.venv). The reason is above." }
+    python -m venv .venv
+    if ($LASTEXITCODE -ne 0) { throw "Python couldn't make its folder (.venv) here: see the message above." }
 }
-$installed = ".venv\requirements.installed"
-if (-not (Test-Path $installed) -or (Get-Content requirements.txt -Raw) -ne (Get-Content $installed -Raw)) {
-    & .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -q -r requirements.txt
-    if ($LASTEXITCODE -ne 0) {
-        throw "What the app needs couldn't be installed (see above). Check the internet connection, then start it again."
+# The packages the app needs: installed the first time, and again whenever requirements.txt has changed. Which ones are
+# there is noted only once pip is done, so an install that was cut short is tried again the next time.
+$note = ".\.venv\installed.txt"
+$needed = (Get-FileHash requirements.txt).Hash
+if ($new -or -not (Test-Path $note) -or (Get-Content $note -TotalCount 1) -ne $needed) {
+    Write-Host "Installing the packages the app needs..."
+    & $python -m pip install --quiet --disable-pip-version-check -r requirements.txt
+    if ($LASTEXITCODE -eq 0) {
+        Set-Content $note $needed
+    } elseif ($new) {
+        throw "The packages the app needs couldn't be installed: see the message above. Is this computer online?"
+    } else {
+        Write-Warning "The app's packages couldn't be brought up to date (see above). Starting with the ones from before."
     }
-    Copy-Item requirements.txt $installed -Force
 }
-
 # The port comes from the app's own settings, so one set in the .env file counts here too.
-$port = (& .\.venv\Scripts\python -c "from tutor import config; print(config.PORT)") | Select-Object -Last 1
+$port = (& $python -c "from tutor import config; print(config.PORT)") | Select-Object -Last 1
 if (-not $port) { $port = "8765" }
 $url = "http://127.0.0.1:$port"
 
@@ -51,14 +38,14 @@ $opener = Start-Job -ArgumentList $url -ScriptBlock {
     for ($i = 0; $i -lt 120; $i++) {
         try {
             Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 2 | Out-Null
-            try { Start-Process "msedge" $url -ErrorAction Stop } catch { Start-Process $url }
+            # Chrome turns what you say into text on this computer. Edge can't yet. Without Chrome: the usual browser.
+            try { Start-Process "chrome" $url -ErrorAction Stop } catch { Start-Process $url }
             return
         } catch { Start-Sleep -Milliseconds 250 }
     }
 }
-Write-Host "Voice Tutor is running. Keep this window open while you use it; close it to stop."
 try {
-    .\.venv\Scripts\python -m tutor.server
+    & $python -m tutor.server
 } finally {
     Remove-Job $opener -Force -ErrorAction SilentlyContinue
 }

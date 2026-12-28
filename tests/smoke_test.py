@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 
 tmp = tempfile.mkdtemp()
@@ -17,7 +18,8 @@ from tutor import store  # noqa: E402
 from tutor.ingest import ingest_file  # noqa: E402
 from tutor.prompts import build_system  # noqa: E402
 from tutor.session import subject_index  # noqa: E402
-from tutor.tools import ToolContext, render_board  # noqa: E402
+from tutor.board import render_html  # noqa: E402
+from tutor.tools import ToolContext  # noqa: E402
 
 
 async def main():
@@ -60,8 +62,12 @@ async def main():
     # Retention can't be confirmed in the same session...
     r = await ctx.run("record_progress", {"module": "M1 Basics", "topic": "Accrued expenses",
                                           "status": "Retention confirmed", "evidence": "again", "independent": True})
-    assert r.is_error and "same session" in r.content, r.content
-    # ...but can in a later one.
+    assert r.is_error and "Demonstrated earlier today" in r.content, r.content
+    # ...but can in one a week later. (Sooner than that it shows little.)
+    prog = store.load_progress(sid)
+    shown = store.find_topic(prog, "M1 Basics", "Accrued expenses")
+    shown["demonstrated"] = shown["updated"] = (store.study_date() - timedelta(days=7)).isoformat()
+    store.save_progress(sid, prog)
     later = ToolContext(sid, "sess-2", lambda: subject_index(sid), lambda: 5)
     r = await later.run("record_progress", {"module": "M1", "topic": "accrued expenses",
                                             "status": "Retention confirmed", "evidence": "again", "independent": True})
@@ -85,12 +91,12 @@ async def main():
     prog = store.load_progress(sid)
     assert prog["left_off"]["next_start"] == "Deferred revenue" and prog["log"][0]["minutes"] == 5
 
-    html = render_board("**Dr** Cash\n\n| Account | Dr | Cr |\n|---|---|---|\n| Cash | 100 | |\n\n<script>alert(1)</script>")
+    html = render_html("**Dr** Cash\n\n| Account | Dr | Cr |\n|---|---|---|\n| Cash | 100 | |\n\n<script>alert(1)</script>")
     assert "<table>" in html and "<script>" not in html, html
 
     system = build_system(store.get_subject(sid), prog, [{"name": "notes.md", "page_count": 1, "sections": [], "contents": ""}], "accruals")
     text = system[0]["text"]
-    assert "Accrued expenses: Retention confirmed" in text and "Start here: Deferred revenue" in text
+    assert "Accrued expenses: Retention confirmed" in text and "): Deferred revenue" in text.split("Where you left off (")[1]
     print("All smoke tests passed.")
 
 

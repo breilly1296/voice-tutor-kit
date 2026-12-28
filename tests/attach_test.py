@@ -17,13 +17,16 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-PORT = 8797
+from ports import free_port
+
+PORT = free_port()
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
     ANTHROPIC_API_KEY="test-key",
@@ -128,7 +131,12 @@ def xlsx_bytes():
 
 
 async def collect(session, kind, text="", files=None):
-    return [e async for e in session.turn(kind, text, "", files)]
+    from tutor.session import close_client
+
+    try:
+        return [e async for e in session.turn(kind, text, "", files)]
+    finally:
+        await close_client()  # (each asyncio.run has a loop of its own, and the connections to Claude go with it)
 
 
 def main():
@@ -143,7 +151,7 @@ def main():
 
     from tutor import attachments as A
     from tutor import store
-    from tutor.session import TutorSession
+    from tutor.session import TutorSession, close_client
 
     s = store.create_subject("Attach Subject")
     session = TutorSession(s["id"])
@@ -161,6 +169,20 @@ def main():
     assert note["kind"] == sheet["kind"] == "text"
     assert A.public(pdf) == {"id": pdf["id"], "name": "question.pdf", "kind": "pdf", "pages": 2}
 
+    # A Word file goes in as its text.
+    office = "http://schemas.openxmlformats.org"
+    said = ("The Keeper", "My first page.", "The lamp was out before the ship came.")
+    essay = io.BytesIO()
+    with zipfile.ZipFile(essay, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("_rels/.rels", f'<Relationships xmlns="{office}/package/2006/relationships"><Relationship Id="r1" '
+                                  f'Type="{office}/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", f'<w:document xmlns:w="{office}/wordprocessingml/2006/main"><w:body>'
+                                        + "".join(f"<w:p><w:r><w:t>{x}</w:t></w:r></w:p>" for x in said) + "</w:body></w:document>")
+    word = A.save(subj, sid, "essay.docx", essay.getvalue())
+    kept = (A.files_dir(subj, sid) / word["file"]).read_text("utf-8")
+    assert word["kind"] == "text" and all(x in kept for x in said) and "<w:" not in kept, (word, kept)
+
     # Refused, each with a reason the learner can act on.
     def refused(name, data, ctype="", needle=""):
         try:
@@ -172,7 +194,10 @@ def main():
 
     refused("locked.pdf", pdf_bytes(1, password="pw"), needle="password")
     refused("long.pdf", pdf_bytes(A.MAX_PDF_PAGES + 1), needle="Materials tab")
-    refused("essay.docx", b"PK\x03\x04 not really", needle="Word")
+    refused("essay.docx", b"PK\x03\x04 not really", needle="couldn't be read")
+    refused("essay.doc", b"\xd0\xcf\x11\xe0" + b"\0" * 600, needle="In Word, save it as .docx or PDF")
+    refused("photo.heic", b"\0\0\0 ftypheic", needle="JPEG or PNG")
+    refused("song.xyz", b"la la la", needle="Attach images")
     refused("fake.png", b"this is text, not an image", "image/png", needle="isn't a PNG")
     refused("empty.txt", b"", needle="empty")
     refused("huge.txt", b"x" * (A.MAX_TEXT_CHARS + 10), needle="too long")
@@ -227,10 +252,10 @@ def main():
     assert any(e.get("files") == ["image.png", "question.pdf", "notes.md", "rebates.xlsx"] for e in log)
 
     # A session can't grow past the total limit.
-    old = A.MAX_SESSION_BYTES
-    A.MAX_SESSION_BYTES = 1
+    old = A.MAX_SESSION_SENT
+    A.MAX_SESSION_SENT = 1
     refused("one-more.png", PNG, needle="new one")
-    A.MAX_SESSION_BYTES = old
+    A.MAX_SESSION_SENT = old
 
     # --- Claude's file storage ----------------------------------------------------------------------------
     # None of the files above were uploaded there (nothing asked for it), so they travelled inside each request.
@@ -238,8 +263,11 @@ def main():
     from tutor import config
 
     async def upload(sess, *metas):
-        for m in metas:
-            await sess.upload_attachment(m)
+        try:
+            for m in metas:
+                await sess.upload_attachment(m)
+        finally:
+            await close_client()
 
     def image_source(body):
         return next(b["source"] for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]

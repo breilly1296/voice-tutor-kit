@@ -6,3 +6,7 @@ __pycache__/
 # Secrets and personal study data.
 .env
 data/
+
+# Licensed course material (the Becker textbook PDFs): never commit or publish these.
+/F[1-9]/
+/F[1-9][0-9]/

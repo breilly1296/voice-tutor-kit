@@ -1,0 +1,147 @@
+/* The Progress tab (for a book club: Ideas): panels one below the other, most of them lists of rows. A row says what
+   something is and what there is to say of it, with what can be done about it at the right-hand end. */
+#view-progress h3 { margin-top: var(--s4); }
+#view-progress .read { max-width: var(--measure); font-size: var(--t-read); line-height: 1.5; white-space: pre-line; }
+#view-progress :is(.read, .idea) { overflow-wrap: anywhere; } /* (the name of a file can be longer than a phone is wide) */
+#view-progress .panel-head { flex-wrap: wrap; }
+#view-progress .panel-head :is(input, a) { font-weight: 400; }
+#view-progress .panel-head input { width: 260px; max-width: 100%; }
+
+#view-progress .rows { padding: 0; list-style: none; }
+#view-progress .rows > li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--s2) var(--s4);
+  padding: var(--s3) 0;
+}
+#view-progress .rows > li + li { border-top: 1px solid var(--line); }
+#view-progress .what { min-width: 0; max-width: var(--measure); overflow-wrap: anywhere; }
+#view-progress .what > * + * { margin-top: var(--s1); }
+#view-progress .name { font-weight: 600; }
+#view-progress :is(#notes, #threads) .name { font-weight: 400; } /* (not a name, all there is) */
+#view-progress .when { white-space: nowrap; }
+#view-progress .acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+/* A button without an edge at the right-hand end: its words end where the row does. */
+#view-progress .acts > .ghost:last-child { margin-right: calc(-1 * var(--s2)); }
+#view-progress .what details p { margin-top: var(--s1); color: var(--ink-2); }
+
+/* What opens: the same arrow for all of it. */
+#view-progress summary { display: flex; align-items: center; gap: var(--s2); list-style: none; }
+#view-progress summary::-webkit-details-marker { display: none; }
+#view-progress summary::before {
+  content: ""; flex: none; width: 7px; height: 7px; margin: 0 4px 0 2px;
+  border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg);
+}
+#view-progress details[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
+#view-progress summary:hover::before { border-color: var(--ink); }
+
+/* Next time */
+#comesBack > details { border-top: 1px solid var(--line); padding: var(--s3) 0; }
+#comesBack > details[open] { padding-bottom: 0; }
+#comesBack summary { width: fit-content; }
+#view-progress .add-one {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s2); margin-top: var(--s3);
+}
+#gapsWhy { max-width: 80ch; margin-top: var(--s3); }
+#leftOff button, #pickUp button { margin-top: var(--s3); }
+#leftOff .read + p, #pickUp .read + p { margin-top: var(--s2); }
+
+/* How far something has got: beside the words that say it. */
+#view-progress .meter { display: block; height: 4px; border-radius: 2px; overflow: hidden; background: var(--line-strong); }
+#view-progress .meter span { display: block; height: 100%; background: var(--accent-text); }
+
+/* Topics */
+#topicsTotal .meter { margin-top: var(--s2); }
+#statusPicks { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
+#statusPicks b { font-variant-numeric: tabular-nums; }
+#view-progress .st-In-progress { --tint: var(--s-progress); }
+#view-progress .st-Practised-with-support { --tint: var(--s-support); }
+#view-progress .st-Demonstrated { --tint: var(--s-demo); }
+#view-progress .st-Retention-confirmed { --tint: var(--s-retain); }
+/* Picked: in the colour that its topics have in the list. */
+#statusPicks [aria-pressed="true"] { border-color: var(--ink); background: var(--tint, var(--line-strong)); }
+#view-progress .topic select { background-color: var(--tint, var(--field)); }
+#statusMeans { margin-top: var(--s2); }
+#statusMeans summary { width: fit-content; }
+#statusMeans dl { display: grid; grid-template-columns: auto 1fr; gap: var(--s1) var(--s4); margin-top: var(--s2); }
+#statusMeans dd { margin: 0; color: var(--muted); }
+#topicsHits { margin-top: var(--s3); }
+#sections:not(:empty) { margin-top: var(--s3); }
+#view-progress .part { border-top: 1px solid var(--line); }
+#view-progress .part > summary { padding: var(--s3) 0; }
+#view-progress .part > summary .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#view-progress .part .far { display: flex; align-items: center; gap: var(--s3); }
+#view-progress .part .far b { color: var(--ink); }
+#view-progress .part .far .meter { width: 96px; }
+#view-progress .part > div { padding: 0 0 var(--s3) var(--s5); }
+#view-progress .part h3 { color: var(--ink-2); }
+#view-progress .part .rows > li { padding: var(--s2) 0; }
+#view-progress .part select { width: 190px; padding: 3px var(--s1); font-size: var(--t-small); }
+#view-progress .note summary span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#view-progress .topic .what > .small { color: var(--ink-2); }
+#view-progress .note[open] summary span { white-space: normal; }
+#view-progress .note[open] > summary { align-items: flex-start; }
+#view-progress .note[open] > summary::before { margin-top: 5px; }
+#view-progress .note p { padding-left: 21px; } /* under the words above it */
+#view-progress .note button { margin: var(--s1) 0 0 calc(21px - var(--s2)); }
+
+/* How they like to be taught */
+#view-progress .note-form { display: flex; flex-direction: column; gap: var(--s2); }
+#view-progress .note-form .pick { display: flex; align-items: center; gap: var(--s2); cursor: pointer; }
+#view-progress .note-form .pick input { margin: 0; }
+#notes > li.editing { grid-template-columns: minmax(0, 1fr); }
+#newNote { margin-top: var(--s3); }
+
+/* Past sessions */
+#pastAll { margin-top: var(--s2); }
+#bringInBtn { margin-top: var(--s3); }
+#bringInSays:not(:empty) { margin-top: var(--s2); }
+#bringInChanged ul { margin: var(--s2) 0 var(--s3); padding: 0; list-style: none; }
+#bringInChanged li + li { margin-top: var(--s1); }
+#bringInChanged button { scroll-margin: var(--s4); }
+
+/* A book club's notebook */
+#view-progress .idea { border-top: 1px solid var(--line); }
+#view-progress .idea > summary {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s1) var(--s2); padding: var(--s3) 0;
+}
+#view-progress .idea h3 { margin: 0; }
+#view-progress .idea .glimpse {
+  grid-column: 2 / -1; max-width: var(--measure); overflow: hidden; color: var(--ink-2);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+#view-progress .idea[open] .glimpse { display: none; }
+#view-progress .idea mark { background: var(--warn-soft); color: var(--warn); }
+/* What there is of it, and beside that the place to write. */
+#view-progress .idea .whole {
+  display: grid; grid-template-columns: 1fr 1fr; gap: var(--s4) var(--s5); padding: 0 0 var(--s4) var(--s5);
+}
+#view-progress .idea .so-far > * + * { margin-top: var(--s3); }
+#view-progress .idea .acts { grid-column: 1 / -1; }
+#view-progress .idea h4 { font-size: var(--t-small); font-weight: 600; color: var(--muted); }
+#view-progress .idea .quotes { padding: 0; list-style: none; }
+#view-progress .idea .quotes li {
+  max-width: var(--measure); margin-top: var(--s1); padding-left: var(--s3); border-left: 2px solid var(--line-strong);
+}
+#view-progress .idea .draft { display: flex; flex-direction: column; gap: var(--s1); }
+#view-progress .idea .draft textarea {
+  display: block; min-height: 320px; margin-top: var(--s1); font-size: var(--t-read); field-sizing: content;
+}
+#view-progress .idea .problem button { margin-left: var(--s2); color: var(--ink); }
+#view-progress .idea .earlier p { max-width: var(--measure); margin-top: var(--s2); }
+
+@media (max-width: 700px) {
+  #view-progress .rows > li { grid-template-columns: minmax(0, 1fr); }
+  #view-progress .acts > .ghost:first-child { margin-left: calc(-1 * var(--s2)); } /* its words start where the row does */
+  #view-progress .add-one { grid-template-columns: minmax(0, 1fr) auto; }
+  #view-progress .add-one label { grid-column: 1 / -1; }
+  #view-progress .panel-head input { width: 100%; }
+  #view-progress .part > summary { flex-wrap: wrap; }
+  #view-progress .part .far { flex: 1 0 100%; padding-left: var(--s5); }
+  #view-progress .part > div { padding-left: 0; }
+  #view-progress .idea > summary { grid-template-columns: auto minmax(0, 1fr); }
+  #view-progress .idea .about { grid-column: 2; }
+  #view-progress .idea .whole { grid-template-columns: minmax(0, 1fr); padding-left: 0; }
+  #view-progress .idea .draft textarea { min-height: 180px; }
+}
+@media (pointer: coarse) {
+  #view-progress .part select { width: 220px; font-size: 16px; } /* (see base.css) */
+}

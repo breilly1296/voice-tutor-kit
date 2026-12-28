@@ -9,52 +9,54 @@ import ipaddress
 import json
 import os
 import re
-import shutil
-import tempfile
 import time
 import uuid
 from pathlib import Path
 
-import anthropic
-import dotenv
 import httpx2
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import Field
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 
-from . import attachments, config, ingest, other, plan, reader, store, today, voice
-from .ingest import ScannedPdf, ingest_file, read_tracker
+from . import attachments, config, library, memory, notice, pdf, plan, planning, records, store, today, upkeep, voice
+from .claude import client, load as load_claude, problem
 from .log import log, setup as setup_logging
-from .session import TutorSession, client, close_client, forget_index
-
-sessions: dict[str, TutorSession] = {}
-session_locks: dict[str, asyncio.Lock] = {}
-jobs: dict[str, dict] = {}    # material files being read in, or that couldn't be (until dismissed)
-_ingesting: set[str] = set()  # uploads being read in, so the same file isn't overwritten half-way through
-_incoming: set[str] = set()   # their working copies
-_ingest_slots = asyncio.Semaphore(2)
-_background: set[asyncio.Task] = set()
+from .session import TutorSession, forget_index
+from .shared import (Sent, forget as _forget, held as _held, in_session, lock_for as _lock_for, replies, session_locks, sessions,
+                     spawn, subject_or_404, tell_tutor)
+from .tools import tally_event
 
 
-def _spawn(coro) -> None:
-    task = asyncio.create_task(coro)
-    _background.add(task)
-    task.add_done_callback(_background.discard)
+LOAD_CLAUDE_AFTER_S = 2  # the page that woke the server, and its scripts and styles, go out first
+
+
+async def _load_claude() -> None:
+    """Get what talking to Claude needs ready before it is needed: see claude.py."""
+    await asyncio.sleep(LOAD_CLAUDE_AFTER_S)
+    await load_claude()
 
 
 @contextlib.asynccontextmanager
 async def _lifespan(_: FastAPI):
-    sweeper = asyncio.create_task(_sweep_idle_sessions()) if config.IDLE_CLOSE_HOURS > 0 else None
+    beside = [asyncio.create_task(_load_claude())]
+    if config.IDLE_CLOSE_HOURS > 0:
+        beside.append(asyncio.create_task(_sweep_idle_sessions()))
+    notices = notice.start()
     try:
         yield
     finally:
-        if sweeper:
-            sweeper.cancel()
+        if notices:
+            notices.stop()
+        for task in beside:
+            task.cancel()
 
 
 app = FastAPI(title="Voice Tutor", lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=config.WEB_DIR), name="static")
+for part in (library, planning, records, upkeep):
+    app.include_router(part.router)
 
 
 # ---------------------------------------------------------------------------
@@ -118,12 +120,21 @@ class _Guard:
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
-                message = {**message, "headers": [*message.get("headers", []), *_SECURITY_HEADERS]}
+                # An answer that sets one of these itself means it: a page of a PDF may be framed by the app's own page.
+                # (Of two content policies a browser enforces both, so the stricter one would win.)
+                own = message.get("headers", [])
+                set_already = {name.lower() for name, _ in own}
+                message = {**message, "headers": [*own, *(h for h in _SECURITY_HEADERS if h[0] not in set_already)]}
             await send(message)
 
         await self.inner(scope, receive, send_with_headers)
 
 
+# The page's files and the long lists it asks for (a plan's calendar, say) go out compressed: a third of the bytes or less, for a
+# phone. By itself this leaves alone what comes in pieces as it is made, a reply and its voice. The learner's own files go out as
+# they are too: a browser may ask for those in parts.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6,
+                   exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "application/pdf", "application/octet-stream"))
 app.add_middleware(_Guard)
 
 
@@ -134,21 +145,25 @@ async def _damaged_file(_: Request, error: store.DamagedFile):
     return JSONResponse({"detail": str(error)}, status_code=500)
 
 
-def _subject_or_404(subject_id: str) -> dict:
-    try:
-        return store.get_subject(subject_id)
-    except KeyError:
-        raise HTTPException(404, "No such subject")
+@app.exception_handler(store.InUse)
+async def _file_in_use(_: Request, error: store.InUse):
+    log.error(f"A file is in use: {error}")
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+_STATIC_REF = re.compile(r'"/static/([\w./-]+\.(?:js|css))"')
+
+
+def _with_version(found: re.Match) -> str:
+    version = hashlib.sha1((config.WEB_DIR / found[1]).read_bytes()).hexdigest()[:10]
+    return f'"/static/{found[1]}?v={version}"'
 
 
 @app.get("/")
 async def index():
     # Always the newest app after a deploy: the page isn't cached, and its script and styles carry a version.
     html = (config.WEB_DIR / "index.html").read_text(encoding="utf-8")
-    for name in ("app.js", "style.css"):
-        version = hashlib.sha1((config.WEB_DIR / name).read_bytes()).hexdigest()[:10]
-        html = html.replace(f"/static/{name}\"", f"/static/{name}?v={version}\"")
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(_STATIC_REF.sub(_with_version, html), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.ico")
@@ -164,373 +179,13 @@ async def touch_icon():
 
 @app.get("/api/check")
 async def check():
-    """Confirm the API credentials work (a free models lookup). "keys" tells the page why not, when it is the
-    key: "missing" or "rejected"; "setup" says whether a key can be put in on the page."""
-    info = {"model": config.MODEL, "effort": config.EFFORT, "speed": config.SPEED, "setup": _keys_editable(),
-            "provider": config.PROVIDER, "provider_name": other.name()}
-    if other.active():
-        # Another provider in Claude's place: its list of models is the free lookup.
-        info.update(model=other.model(), effort=None, speed=None)
-        if not config.OTHER_API_KEY and not other.is_local(other.base_url()):
-            return {"ok": False, "keys": "missing", "error": _key_help(rejected=False), **info}
-        try:
-            await other.list_models(other.base_url(), config.OTHER_API_KEY)
-            return {"ok": True, **info}
-        except other.OtherError as e:
-            if e.kind == "key":
-                return {"ok": False, "keys": "rejected", "error": _key_help(rejected=True), **info}
-            return {"ok": False, "error": _other_problem(e), **info}
+    """Confirm the API credentials work (a free models lookup)."""
+    info = {"model": config.MODEL, "effort": config.EFFORT, "speed": config.SPEED}
     try:
-        await client().models.retrieve(config.MODEL)
+        await (await client()).models.retrieve(config.MODEL)
         return {"ok": True, **info}
-    except anthropic.AuthenticationError:
-        return {"ok": False, "keys": "rejected", "error": _key_help(rejected=True), **info}
-    except anthropic.APIConnectionError:
-        return {"ok": False, "error": "Couldn't reach the Claude API. Check your internet connection.", **info}
-    except anthropic.APIStatusError as e:
-        return {"ok": False, "error": f"API error {e.status_code}: {e.message}", **info}
-    except Exception:  # no credentials configured at all
-        return {"ok": False, "keys": "missing", "error": _key_help(rejected=False), **info}
-
-
-# ---------------------------------------------------------------------------
-# API keys, put in on the page. Someone setting the app up for themselves pastes their Claude key (and, for the
-# voice, their ElevenLabs key) into the Welcome screen instead of editing the .env file by hand. A key is tried
-# first, saved to that file only if it works, and used from then on without a restart. Keys go in and never
-# come back out: the page is only told whether there is one.
-# ---------------------------------------------------------------------------
-
-CONSOLE_KEYS_URL = "https://platform.claude.com/keys/api-keys"
-CONSOLE_BILLING_URL = "https://platform.claude.com/spending/billing"
-
-
-def _keys_editable() -> bool:
-    """Only the app on your own computer. Hosted, the keys come from where it is hosted (Secret Manager on Cloud
-    Run); opened to the network, anyone who can reach it could replace them."""
-    return not config.HOSTED and not config.OPEN_NETWORK and _loopback(config.HOST)
-
-
-def _key_help(rejected: bool) -> str:
-    """What to do about a Claude key that is missing or wasn't accepted."""
-    who = other.name()
-    what = f"{who} didn't accept the API key." if rejected else f"There is no {who} API key yet."
-    if _keys_editable():
-        return f"{what} Put one in under Settings (API keys)."
-    if other.active():
-        return f"{what} Set TUTOR_OTHER_API_KEY where the app is hosted or in its .env file, then start it again."
-    return (f"{what} Set ANTHROPIC_API_KEY where the app is hosted (on Cloud Run, the anthropic-api-key secret) "
-            "or in its .env file, then start it again.")
-
-
-def _no_credit(e: Exception) -> bool:
-    """Claude refused because the account has no credit (a new Console account starts with none)."""
-    return isinstance(e, anthropic.APIStatusError) and (e.status_code == 402 or "credit balance" in str(e.message).lower())
-
-
-NO_CREDIT = (f"Your Claude account has no credit left, so Claude didn't answer. Add some in the Claude Console "
-             f"(Billing: {CONSOLE_BILLING_URL}), then try again.")
-
-
-def _other_problem(e: "other.OtherError") -> str:
-    """Why a request to the provider standing in for Claude didn't work, in words for the learner."""
-    who = other.name()
-    if e.kind == "key":
-        return _key_help(rejected=True)
-    if e.kind == "connection":
-        return f"Couldn't reach {who}. Check the connection."
-    log.error(f"{who} API error {e.status_code}: {e.message}")
-    if e.kind == "credit":
-        billing = other.PRESETS.get(config.PROVIDER, {}).get("billing_url")
-        return (f"{who} says this account has no credit or quota left, so it didn't answer. Add some"
-                + (f" ({billing})" if billing else " in your account there") + ", then try again.")
-    if e.kind == "busy":
-        return f"{who} is busy or had a hiccup. Try again in a moment."
-    low = e.message.lower()
-    if "context" in low and any(w in low for w in ("length", "window", "maximum", "too long", "exceed")):
-        return (f"This session has grown longer than {other.model()} can take in. End it and start a new one: the "
-                "tutor picks up from its notes.")
-    return f"{who} couldn't take the request (error {e.status_code}). The details are in the server log."
-
-
-class SetupKeys(BaseModel):
-    anthropic_key: str = Field(default="", max_length=500)
-    elevenlabs_key: str = Field(default="", max_length=500)
-    # Who answers: "claude", or one of other.PRESETS, or "other" (then with its web address). Empty: as it is.
-    provider: str = Field(default="", max_length=20)
-    other_key: str = Field(default="", max_length=500)
-    other_url: str = Field(default="", max_length=300)
-    other_model: str = Field(default="", max_length=200)
-
-
-def _setup_state() -> dict:
-    """What the page may know: which provider, and whether there are keys. Never the keys."""
-    return {"editable": _keys_editable(), "claude_key": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
-            "voice_key": voice.enabled(),
-            "provider": config.PROVIDER, "provider_name": other.name(),
-            "other_key": bool(config.OTHER_API_KEY) if other.active() else False,
-            "other_url": other.base_url() if config.PROVIDER == "other" else "",
-            "other_model": other.model() if other.active() else "",
-            "providers": [{"id": k, "label": p["label"], "name": p["name"], "model": p["model"],
-                           "keys_url": p["keys_url"]} for k, p in other.PRESETS.items()]}
-
-
-def _key_shaped(key: str) -> bool:
-    """One unbroken run of ordinary characters, as a key is: nothing that would spoil a line of the .env file."""
-    return bool(re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,400}", key))
-
-
-NOT_A_KEY = "That doesn't look like a key. Copy it again, all of it and nothing else."
-
-
-async def _try_claude_key(key: str) -> str:
-    """Why Claude won't take this key, in words; empty if it does."""
-    if not _key_shaped(key):
-        return NOT_A_KEY
-    headers = {"anthropic-workspace-id": config.WORKSPACE_ID} if config.WORKSPACE_ID else None
-    trial = anthropic.AsyncAnthropic(api_key=key, default_headers=headers, max_retries=1)
-    try:
-        await trial.models.retrieve(config.MODEL)
-    except anthropic.AuthenticationError:
-        return ("Claude didn't accept that key. Copy it again from the Claude Console (it starts with sk-ant-), or "
-                "create a new one there.")
-    except anthropic.APIConnectionError:
-        return "Couldn't reach Claude to try the key. Check your internet connection, then try again."
-    except anthropic.APIStatusError as e:
-        if e.status_code == 403:
-            return "Claude knows that key but it isn't allowed to be used here. Create a new one in the Claude Console."
-        if e.status_code == 404:
-            return f"The key works, but the account can't use the model {config.MODEL} (TUTOR_MODEL in the .env file)."
-        return f"Claude couldn't try the key just now (error {e.status_code}). Try again in a moment."
-    finally:
-        await trial.close()
-    return ""
-
-
-async def _try_voice_key(key: str) -> str:
-    if not _key_shaped(key):
-        return NOT_A_KEY
-    try:
-        await voice.check_key(key)
-    except voice.VoiceError as e:
-        if e.status == 401:
-            return "ElevenLabs didn't accept that key. Copy it again from elevenlabs.io (Developers, API keys)."
-        return e.message
-    except httpx2.HTTPError:
-        return "Couldn't reach ElevenLabs to try the key. Check your internet connection, then try again."
-    return ""
-
-
-def _save_key(name: str, key: str) -> str:
-    """Write one key to the settings file, leaving its other lines alone. Empty, or why it couldn't be (the key
-    is in use all the same, until the app is next started)."""
-    try:
-        config.ENV_FILE.touch(exist_ok=True)
-        dotenv.set_key(config.ENV_FILE, name, key, quote_mode="never")
-        with contextlib.suppress(OSError):
-            config.ENV_FILE.chmod(0o600)  # yours alone to read, where the system has such a thing
-    except OSError as e:
-        log.error(f"Couldn't save {name} to {config.ENV_FILE} ({type(e).__name__}: {e.strerror or e})")
-        return (f"The key works, but it couldn't be saved to {config.ENV_FILE} ({e.strerror or type(e).__name__}), "
-                "so it will be asked for again next time.")
-    return ""
-
-
-def _save_settings(values: dict[str, str]) -> str:
-    """Write these lines to the settings file. Empty, or why the first that failed couldn't be."""
-    return next((p for p in (_save_key(k, v) for k, v in values.items()) if p), "")
-
-
-async def _use_other(body: SetupKeys) -> dict:
-    """Try another provider with what was typed in, and change over to it if it answers."""
-    provider = body.provider
-    preset = other.PRESETS.get(provider)
-    url = preset["base_url"] if preset else body.other_url.strip().rstrip("/")
-    model_id = body.other_model.strip() or (preset["model"] if preset else "")
-    same = provider == config.PROVIDER and url == other.base_url()
-    key = body.other_key.strip() or (config.OTHER_API_KEY if same else "") or ""
-    if not preset:
-        problem = other.url_problem(url)
-        if problem:
-            return {"ok": False, "error": problem}
-    if not re.fullmatch(r"[A-Za-z0-9._:/@+-]{1,200}", model_id):
-        return {"ok": False, "error": "Type the name of the model to use, exactly as the provider writes it."}
-    if key and not _key_shaped(key):
-        return {"ok": False, "error": NOT_A_KEY}
-    if not key and not other.is_local(url):
-        return {"ok": False, "error": "Paste the key first."}
-    problem, models = await other.try_key(provider, url, key, model_id)
-    if problem:
-        return {"ok": False, "error": problem, **({"models": models[:300]} if models else {})}
-    await other.use(provider, "" if preset else url, key, model_id)
-    unsaved = _save_settings({"TUTOR_PROVIDER": provider, "TUTOR_OTHER_BASE_URL": "" if preset else url,
-                              "TUTOR_OTHER_API_KEY": key, "TUTOR_OTHER_MODEL": model_id})
-    log.info(f"The tutor now runs on {other.name()} ({model_id}), as set on the page.")
-    return {"ok": True, **({"warning": unsaved} if unsaved else {}), **({"models": models[:300]} if models else {})}
-
-
-@app.get("/api/setup")
-def setup_state():
-    return _setup_state()
-
-
-@app.post("/api/setup")
-async def save_keys(body: SetupKeys):
-    """Try the keys pasted in, and keep the ones that work. Each is answered for separately, so a good Claude key
-    is kept even if the voice key beside it was mistyped."""
-    if not _keys_editable():
-        raise HTTPException(403, "This app's keys are set where it is hosted, not from the page.")
-    claude_key, voice_key = body.anthropic_key.strip(), body.elevenlabs_key.strip()
-    provider = body.provider.strip().lower()
-    if provider and provider not in other.PROVIDERS:
-        raise HTTPException(400, "That isn't one of the providers this app knows.")
-    body.provider = provider
-    changing = bool(provider) and (provider != "claude" or config.PROVIDER != "claude")
-    if not claude_key and not voice_key and not changing:
-        raise HTTPException(400, "Paste a key first.")
-    result: dict = {}
-    if provider and provider != "claude":
-        result["ai"] = await _use_other(body)
-        claude_key = ""  # a Claude key left in its box isn't what was asked for
-    if claude_key:
-        problem = await _try_claude_key(claude_key)
-        if problem:
-            result["claude"] = {"ok": False, "error": problem}
-        else:
-            os.environ["ANTHROPIC_API_KEY"] = claude_key
-            await close_client()  # the next request to Claude is made with the new key
-            unsaved = _save_key("ANTHROPIC_API_KEY", claude_key)
-            log.info("A Claude API key was put in on the page.")
-            result["claude"] = {"ok": True, **({"warning": unsaved} if unsaved else {})}
-    if provider == "claude" and config.PROVIDER != "claude" and not (result.get("claude") or {}).get("error"):
-        # Back to Claude from another provider.
-        if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
-            result["claude"] = {"ok": False, "error": "Paste your Claude key first."}
-        else:
-            await other.use("claude")
-            unsaved = _save_settings({"TUTOR_PROVIDER": "claude"})
-            log.info("The tutor now runs on Claude, as set on the page.")
-            result["claude"] = {"ok": True, **({"warning": unsaved} if unsaved else {})}
-    if voice_key:
-        problem = await _try_voice_key(voice_key)
-        if problem:
-            result["voice"] = {"ok": False, "error": problem}
-        else:
-            os.environ["ELEVENLABS_API_KEY"] = voice_key
-            await voice.use_key(voice_key)
-            unsaved = _save_key("ELEVENLABS_API_KEY", voice_key)
-            log.info("An ElevenLabs API key was put in on the page.")
-            result["voice"] = {"ok": True, **({"warning": unsaved} if unsaved else {})}
-    return {**result, **_setup_state()}
-
-
-# ---------------------------------------------------------------------------
-# Study plan
-#
-# A handler that only reads and writes the data files is a plain function: FastAPI runs it on a worker thread,
-# so a slow disk (on the hosted app, every file is a trip to the storage bucket) never holds up the replies and
-# the voice streaming through the event loop. Handlers that use the server's own state in memory (sessions,
-# the files being read in) stay async and send their file work to a thread themselves.
-# ---------------------------------------------------------------------------
-
-
-class PlanBuild(BaseModel):
-    exam_date: str
-    weekday_min: int = 120
-    weekend_min: int = 240
-    today_min: int | None = None
-    replace: bool = False
-
-
-class PlanPatch(BaseModel):
-    exam_date: str | None = None
-    weekday_min: int | None = None
-    weekend_min: int | None = None
-    day: str | None = None
-    day_min: int | None = None
-
-
-class PlanDone(BaseModel):
-    minutes: int | None = None
-    correct: int | None = None
-    total: int | None = None
-    note: str = ""
-
-
-def _plan_payload(subject_id: str, pl: dict | None, full: bool = False) -> dict:
-    if not pl:
-        course = plan.load_course(subject_id)
-        # "book": the plan to build would be a book's, which the Plan tab words differently.
-        return {"exists": False, "has_course": course is not None, **({"book": True} if plan.is_book(course) else {})}
-    out = {"exists": True, **plan.summary(pl, days=7)}
-    if full:
-        out["weeks"] = plan.weeks(pl)
-    return out
-
-
-@app.get("/api/subjects/{subject_id}/plan")
-def get_plan(subject_id: str, full: bool = False):
-    _subject_or_404(subject_id)
-    return _plan_payload(subject_id, plan.current(subject_id), full)
-
-
-@app.get("/api/subjects/{subject_id}/plan/calendar")
-def get_plan_calendar(subject_id: str):
-    """The plan day by day, from its first day to the exam, for the Calendar tab."""
-    _subject_or_404(subject_id)
-    pl = plan.current(subject_id)
-    if not pl:
-        return _plan_payload(subject_id, None)
-    return {"exists": True, "provider": plan.provider(pl), **plan.calendar(pl)}
-
-
-@app.post("/api/subjects/{subject_id}/plan")
-def build_plan(subject_id: str, body: PlanBuild):
-    _subject_or_404(subject_id)
-    if plan.load_plan(subject_id) and not body.replace:
-        raise HTTPException(409, "A plan already exists; rebuilding would erase what you've checked off.")
-    try:
-        pl = plan.build(subject_id, body.exam_date, body.weekday_min, body.weekend_min, today_min=body.today_min)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    return _plan_payload(subject_id, pl, full=True)
-
-
-@app.patch("/api/subjects/{subject_id}/plan")
-def patch_plan(subject_id: str, body: PlanPatch):
-    _subject_or_404(subject_id)
-    if not plan.load_plan(subject_id):
-        raise HTTPException(404, "No plan yet")
-    try:
-        pl = plan.update_settings(subject_id, body.exam_date, body.weekday_min, body.weekend_min, body.day,
-                                  body.day_min)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    return _plan_payload(subject_id, pl, full=True)
-
-
-@app.post("/api/subjects/{subject_id}/plan/tasks/{task_id}/done")
-def plan_task_done(subject_id: str, task_id: str, body: PlanDone):
-    _subject_or_404(subject_id)
-    if body.total is not None and (body.total <= 0 or body.correct is None or not 0 <= body.correct <= body.total):
-        raise HTTPException(400, "The score needs a number correct between 0 and the total.")
-    try:
-        out = today.finish(subject_id, task_id, part=True if body.minutes else None, minutes=body.minutes,
-                           correct=body.correct, total=body.total, note=body.note)
-    except KeyError:
-        raise HTTPException(404, "No such plan item")
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    return {**_plan_payload(subject_id, plan.current(subject_id)), "added": [t["title"] for t in out["added"]]}
-
-
-@app.post("/api/subjects/{subject_id}/plan/tasks/{task_id}/undo")
-def plan_task_undo(subject_id: str, task_id: str):
-    _subject_or_404(subject_id)
-    try:
-        today.undo(subject_id, task_id)
-    except KeyError:
-        raise HTTPException(404, "No such plan item")
-    return _plan_payload(subject_id, plan.current(subject_id))
+    except Exception as e:  # noqa: BLE001 - whatever it is, the page says it in words
+        return {"ok": False, "error": problem(e, " in the check of the credentials").message, **info}
 
 
 # ---------------------------------------------------------------------------
@@ -538,18 +193,20 @@ def plan_task_undo(subject_id: str, task_id: str):
 # ---------------------------------------------------------------------------
 
 
-class TodayIn(BaseModel):
+class TodayIn(Sent):
     subject_id: str | None = None
 
 
-class StepDone(BaseModel):
+class StepDone(Sent):
     subject_id: str | None = None
     part: bool | None = None  # None: the plan decides (today's part of a longer item, or all of it)
+    outcome: str = "done"  # or "covered" (talked through, not done alone), or "skipped" (left out of the plan)
+    seen: int | None = None  # how much of it was done when the page last showed it: a second tap isn't counted again
 
 
 def _default_subject() -> str | None:
     subjects = store.list_subjects()
-    with_plan = [s["id"] for s in subjects if plan.load_plan(s["id"])]
+    with_plan = [s["id"] for s in subjects if plan.plan_path(s["id"]).exists()]
     return (with_plan or [s["id"] for s in subjects] or [None])[0]
 
 
@@ -557,7 +214,7 @@ def _today_subject(subject_id: str | None) -> str:
     sid = subject_id or _default_subject()
     if not sid:
         raise HTTPException(404, "No subject yet")
-    _subject_or_404(sid)
+    subject_or_404(sid)
     return sid
 
 
@@ -567,22 +224,6 @@ def _adopt(s: TutorSession) -> TutorSession:
     s = sessions.setdefault(s.id, s)
     _lock_for(s.id)
     return s
-
-
-def _lock_for(session_id: str) -> asyncio.Lock:
-    """The lock a session's replies take turns on. (A request that holds a session can outlast its place in
-    memory, see _forget: it asks for the lock by this, never by indexing session_locks.)"""
-    return session_locks.setdefault(session_id, asyncio.Lock())
-
-
-def _forget(s: TutorSession) -> None:
-    """Let go of a session that has ended, once no reply is being written in it. Everything about it is on disk,
-    and a request for it later reads it back from there. (Otherwise every session ended stayed in memory until
-    the idle sweep, which never runs with TUTOR_IDLE_CLOSE_HOURS=0.)"""
-    lock = session_locks.get(s.id)
-    if s.ended and not (lock and lock.locked()) and sessions.get(s.id) is s:
-        sessions.pop(s.id, None)
-        session_locks.pop(s.id, None)
 
 
 def _live_session(session_id: str) -> TutorSession | None:
@@ -601,10 +242,36 @@ async def _wait_for_reply(lock: asyncio.Lock, seconds: float) -> None:
             pass
 
 
+# ---------------------------------------------------------------------------
+# Closing a session nobody ended. Its summary is asked of the tutor then; if that fails (no connection, no credits), the
+# session is kept and closed later, so that what was done in it is never lost.
+# ---------------------------------------------------------------------------
+
 NEW_DAY_NOTE = ("[App: a new study day has started, so this earlier session is being closed. The learner isn't "
                 "here to hear a goodbye.]")
 IDLE_NOTE = ("[App: the learner left this session open and hasn't been back for hours, so it is being closed. "
              "They aren't here to hear a goodbye.]")
+NEXT_NOTE = ("[App: the learner is starting a new session, so this one, which was left open, is being closed. They aren't here "
+             "to hear a goodbye.]")
+LEFT_NOTE = "[App: the learner has ended this session and gone. They aren't here to hear a goodbye.]"
+HANDOVER_S = 45  # how long a new session waits for the last one's notes to be saved
+CLOSE_TRIES = 5  # after so many failures the app writes the session's entry in the log itself
+OLD_S = 14 * 86400  # a session left for longer than this gets that entry straight away, without a paid request
+_again_later: dict[str, asyncio.TimerHandle] = {}  # session id -> when closing it is tried again
+
+
+async def _close_earlier(subject_id: str, last: str = "") -> None:
+    """Close the subject's sessions that are still open, and wait for their notes: the next session's instructions are
+    written from them, once, as it starts. (If that takes too long the new session starts anyway, and its tutor is told
+    when they are there.) last: one to close whether or not it is known to be open."""
+    ids = await asyncio.to_thread(memory.open_sessions, subject_id)
+    ids += [last] if last and last not in ids else []
+    ids += [s.id for s in list(sessions.values()) if s.subject_id == subject_id and not s.ended and s.id not in ids]
+    if ids:
+        closing = [spawn(_close_session(i, NEXT_NOTE)) for i in ids]
+        _, late = await asyncio.wait(closing, timeout=HANDOVER_S)
+        if late:
+            log.warning(f"Starting a session in {subject_id} before the notes of {len(late)} earlier one(s) are saved.")
 
 
 def _stale(s: TutorSession) -> bool:
@@ -621,29 +288,61 @@ async def _close_session(session_id: str, note: str = NEW_DAY_NOTE, only_if_stal
     try:
         if not s.ended:
             await _close_now(s, note, only_if_stale)
+        else:  # it ended, but the subject's list of open sessions doesn't know it yet
+            await asyncio.to_thread(memory.closed, s.subject_id, s.id)
     finally:
         _forget(s)  # closed now or before: it needn't stay in memory (one read back from disk to look included)
 
 
 async def _close_now(s: TutorSession, note: str, only_if_stale: bool) -> None:
     async with _lock_for(s.id):
-        if s.ended or (only_if_stale and not _stale(s)):  # they came back while this was waiting its turn
+        if s.ended or (only_if_stale and not s.closing and not _stale(s)):  # they came back while this was waiting its turn
             return
         # The session's clock stops at the last thing the learner did in it, not hours later when it is closed.
         s.stop_clock(at=s.last_active)
-        if s.tools.summary_saved or not s.messages:
-            s.ended = True
-            await asyncio.to_thread(s.save)
-            await s.release_files()
+        if s.closing and s.closing.get("left"):
+            note = LEFT_NOTE
+        if time.time() - s.last_active > OLD_S:
+            await s.give_up()
             return
+        closing = s.closing
         try:
-            async for _ in s.turn("end", note):
+            async for _ in s.turn("close", note):  # (nothing is asked of Claude if there is nothing new to save)
                 pass
-        except Exception as e:  # noqa: BLE001 - best effort; the day goes on regardless
-            log.exception(f"Closing session {s.id} failed ({type(e).__name__})")
-            s.ended = True
-            await asyncio.to_thread(s.save)
-            await s.release_files()
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, the session is kept
+            why = problem(e, f" while closing session {s.id}")
+            s.closing = closing  # (how often it has been tried counts on, also if it went wrong as its end was written down)
+            wait = await s.put_off_closing(why.message, counts=not why.theirs)
+            if s.closing["counted"] >= CLOSE_TRIES:
+                log.warning(f"Session {s.id} couldn't be summed up; its entry in the log is the app's own.")
+                await s.give_up()
+            else:
+                _close_again_in(s.id, wait)
+            return
+    if s.tools.summary_saved:
+        await asyncio.to_thread(_pass_on_notes, s)
+
+
+def _close_again_in(session_id: str, seconds: float) -> None:
+    waiting = _again_later.pop(session_id, None)
+    if waiting:
+        waiting.cancel()
+
+    def now() -> None:
+        _again_later.pop(session_id, None)
+        spawn(_close_session(session_id, IDLE_NOTE))
+    _again_later[session_id] = asyncio.get_running_loop().call_later(seconds, now)
+
+
+def _pass_on_notes(s: TutorSession) -> None:
+    """The notes of a session that was closed late: the tutor of the one that has begun since had to start without them."""
+    progress = store.load_progress(s.subject_id)
+    entry = next((e for e in progress["log"] if e.get("session") == s.id), None)
+    if entry is None or not any(o.subject_id == s.subject_id and o.started > s.last_active for o in list(sessions.values())):
+        return
+    left = progress["left_off"]
+    tell_tutor(s.subject_id, f"The notes of the session before this one have only now been saved. {entry['summary']}"
+               + (f" It was to go on with: {left['next_start']}" if left.get("session") == s.id else ""), but=s.id)
 
 
 _swept: set[str] = set()
@@ -652,15 +351,13 @@ _swept: set[str] = set()
 async def _sweep_idle_sessions() -> None:
     """Close sessions left open. Without this, a tab that was closed or lost (a phone dropping the page, a
     reload that never came back) leaves a session that never saves "where we left off"."""
-    idle = config.IDLE_CLOSE_HOURS * 3600
     # Not straight away: a hosted server usually starts because the learner just opened the app, and
     # whatever they are coming back to should be picked up by them first.
     await asyncio.sleep(120)
     while True:
         try:
-            # Only the last two weeks: older ones were dealt with by an earlier sweep or predate it.
-            for sid in await asyncio.to_thread(store.idle_session_ids, idle, 14 * 86400):
-                if sid in _swept:
+            for sid in await asyncio.to_thread(_left_open):
+                if sid in _swept or sid in _again_later:
                     continue
                 await _close_session(sid, IDLE_NOTE, only_if_stale=True)
                 s, lock = sessions.get(sid), session_locks.get(sid)
@@ -672,6 +369,17 @@ async def _sweep_idle_sessions() -> None:
         except Exception as e:  # noqa: BLE001 - housekeeping must never take the server down
             log.exception(f"Idle-session sweep failed ({type(e).__name__})")
         await asyncio.sleep(1800)
+
+
+def _left_open() -> list[str]:
+    """Sessions that may have been left open: the ones a subject says haven't ended, however old, and (for those from
+    before subjects kept that list) the ones whose file has been idle for some hours but not for weeks."""
+    found = []
+    for subject in store.list_subjects():
+        with contextlib.suppress(store.DamagedFile):
+            found += memory.open_sessions(subject["id"])
+    idle = store.idle_session_ids(config.IDLE_CLOSE_HOURS * 3600, OLD_S)
+    return found + [i for i in idle if i not in found]
 
 
 @app.get("/api/today")
@@ -697,19 +405,14 @@ async def begin_today(body: TodayIn):
 async def _begin(sid: str) -> dict:
     v = await asyncio.to_thread(today.begin, sid)
     ds = await asyncio.to_thread(today.day_session, sid)
-    s = None
-    if ds.get("session_id"):
-        if ds.get("date") == plan.study_date().isoformat():
-            s = await asyncio.to_thread(_live_session, ds["session_id"])
-            if s is not None and not s.ended and _stale(s):
-                _spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
-                s = None
-            elif s is not None and s.ended:
-                _forget(s)
-                s = None
-        else:
-            _spawn(_close_session(ds["session_id"]))
+    s, last = None, ds.get("session_id") or ""
+    if last and ds.get("date") == plan.study_date().isoformat():
+        s = await asyncio.to_thread(_live_session, last)
+        if s is not None and (s.ended or _stale(s)):
+            _forget(s)
+            s = None
     if s is None:
+        await _close_earlier(sid, last)
         s = _adopt(await asyncio.to_thread(TutorSession, sid))
         await asyncio.to_thread(today.set_day_session, sid, s.id)
     s.last_active = time.time()
@@ -721,37 +424,42 @@ async def _begin(sid: str) -> dict:
             "history": history, "view": v, "clock": s.clock()}
 
 
-@app.post("/api/today/steps/{task_id}/open")
+@contextlib.contextmanager
+def _step():
+    """What can't be done to a step, as an answer that says so. (Its id can have a slash in it: a course's own codes do.)"""
+    try:
+        yield
+    except KeyError:
+        raise HTTPException(404, "No such step")
+    except (today.Changed, plan.OtherDay) as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/today/steps/{task_id:path}/open")
 def open_step(task_id: str, body: TodayIn):
     """The learner is opening the course platform for this step: time it from now."""
     sid = _today_subject(body.subject_id)
-    try:
+    with _step():
         return {"view": today.go_away(sid, task_id)}
-    except KeyError:
-        raise HTTPException(404, "No such step")
 
 
-@app.post("/api/today/steps/{task_id}/done")
+@app.post("/api/today/steps/{task_id:path}/done")
 def finish_step(task_id: str, body: StepDone):
-    """Tick off a step; returns the new view and the note that tells the tutor."""
+    """Record what became of a step; returns the new view and the note that tells the tutor."""
     sid = _today_subject(body.subject_id)
-    try:
-        out = today.finish(sid, task_id, body.part)
-    except KeyError:
-        raise HTTPException(404, "No such step")
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+    with _step():
+        out = today.finish(sid, task_id, body.part, outcome=body.outcome, seen=body.seen)
     # A repeated tap on a step that's already ticked off changes nothing, and the tutor doesn't hear about it again.
-    return {"view": out["view"], "note": None if out["was_done"] else today.finish_note(out)}
+    return {"view": out["view"], "note": None if out["was_done"] and body.outcome == "done" else today.finish_note(out)}
 
 
-@app.post("/api/today/steps/{task_id}/undo")
+@app.post("/api/today/steps/{task_id:path}/undo")
 def undo_step(task_id: str, body: TodayIn):
     sid = _today_subject(body.subject_id)
-    try:
+    with _step():
         return {"view": today.undo(sid, task_id)}
-    except KeyError:
-        raise HTTPException(404, "No such step")
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +467,7 @@ def undo_step(task_id: str, body: TodayIn):
 # ---------------------------------------------------------------------------
 
 
-class SpeakRequest(BaseModel):
+class SpeakRequest(Sent):
     text: str
     voice: str
     speed: float = 1.0
@@ -768,8 +476,7 @@ class SpeakRequest(BaseModel):
 
 @app.get("/api/voice/status")
 async def voice_status():
-    # ("setup": whether a key can be put in on the page, for what the page says when there is none.)
-    speeds = {"min_speed": voice.MIN_SPEED, "max_speed": voice.MAX_SPEED, "setup": _keys_editable()}
+    speeds = {"min_speed": voice.MIN_SPEED, "max_speed": voice.MAX_SPEED}
     if not voice.enabled():
         return {"available": False, "voices": [], **speeds}
     try:
@@ -787,7 +494,7 @@ async def voice_status():
 @app.post("/api/voice/speak")
 async def voice_speak(body: SpeakRequest):
     if not voice.enabled():
-        raise HTTPException(400, "There is no ElevenLabs API key yet.")
+        raise HTTPException(400, "No ELEVENLABS_API_KEY in .env")
     text = body.text.strip()[:2000]
     if not text:
         raise HTTPException(400, "Nothing to say")
@@ -810,25 +517,17 @@ async def voice_speak(body: SpeakRequest):
 # ---------------------------------------------------------------------------
 
 
-class NewSubject(BaseModel):
+class NewSubject(Sent):
     name: str
     description: str = ""
-    style: str = ""  # "discussion" for a book club, or one of store.PRACTICE (see kinds.py)
-    language: str = Field(default="", max_length=20)  # the language spoken in its sessions, if not the one in Settings
+    style: str = ""  # "discussion" for a book club
+    purpose: str = ""  # what a course is studied for: "exam" or "life" ("": not said)
 
 
-class SubjectPatch(BaseModel):
+class SubjectPatch(Sent):
     name: str | None = None
     description: str | None = None
-    language: str | None = Field(default=None, max_length=20)
-
-
-class TopicEdit(BaseModel):
-    module: str
-    topic: str
-    status: str
-    note: str = ""
-    section: str = ""
+    purpose: str | None = None
 
 
 @app.get("/api/subjects")
@@ -839,30 +538,33 @@ def subjects():
 @app.post("/api/subjects")
 def new_subject(body: NewSubject):
     try:
-        return store.create_subject(body.name, body.description, body.style, body.language)
+        return store.create_subject(body.name, body.description, body.style, body.purpose)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
 
 @app.get("/api/subjects/{subject_id}")
-async def subject_detail(subject_id: str):
-    def read() -> dict:
-        subject = _subject_or_404(subject_id)
-        return {
-            "subject": subject,
-            "progress": store.load_progress(subject_id),
-            "ideas": store.load_ideas(subject_id) if store.is_discussion(subject) else [],
-            "materials": store.list_materials(subject_id),
-        }
-    # The files on a thread; the jobs (kept in the server's memory) here.
-    return {**await asyncio.to_thread(read), "jobs": _open_jobs(subject_id)}
+def subject_detail(subject_id: str):
+    subject, progress = subject_or_404(subject_id), store.load_progress(subject_id)
+    materials = store.list_materials(subject_id)
+    for e in progress["log"]:
+        if e.get("files"):  # those that can still be kept in the materials
+            e["files"] = attachments.not_kept(subject_id, e["files"], materials)
+    return {
+        "subject": subject,
+        "progress": progress,
+        "memory": records.remembered(subject_id, progress),
+        "ideas": store.load_ideas(subject_id) if store.is_discussion(subject) else [],
+        "materials": materials,
+        "jobs": library.open_jobs(subject_id),
+    }
 
 
 @app.patch("/api/subjects/{subject_id}")
 def patch_subject(subject_id: str, body: SubjectPatch):
-    _subject_or_404(subject_id)
+    subject_or_404(subject_id)
     try:
-        return store.update_subject(subject_id, body.name, body.description, body.language)
+        return store.update_subject(subject_id, body.name, body.description, body.purpose)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -871,358 +573,27 @@ def patch_subject(subject_id: str, body: SubjectPatch):
 async def delete_subject(subject_id: str):
     """Delete a subject (the learner confirmed it on the page). Not while something of it is in use: a session
     still open in it would go on writing to a folder that has gone."""
-    subject = _subject_or_404(subject_id)
-    if any(s.subject_id == subject_id and not s.ended for s in sessions.values()):
-        raise HTTPException(409, f"A session is open in {subject['name']}. End it first, then delete the subject.")
-    if any(j["subject_id"] == subject_id and j["status"] in ("processing", "reading") for j in jobs.values()):
-        raise HTTPException(409, f"A file is still being read into {subject['name']}. Wait for it, or stop it, first.")
     try:
+        name = subject_or_404(subject_id)["name"]
+    except store.DamagedFile:
+        name = subject_id  # (its description can't be read, which is one reason to delete it)
+    if await in_session(subject_id) or await asyncio.to_thread(_open_sessions, subject_id):
+        raise HTTPException(409, f"A session is open in {name}. End it first, then delete the subject.")
+    if library.busy(subject_id):
+        raise HTTPException(409, f"A file is still being read into {name}. Wait for it, or stop it, first.")
+    try:
+        await asyncio.to_thread(pdf.let_go)  # Windows doesn't move a folder with an open file in it
         kept = await asyncio.to_thread(store.delete_subject, subject_id)
+    except store.InUse:
+        raise  # says itself which file, and that nothing was changed
     except OSError as e:
         log.error(f"Deleting subject {subject_id} failed ({type(e).__name__}: {e.strerror or e})")
-        raise HTTPException(500, f"{subject['name']} couldn't be deleted ({e.strerror or type(e).__name__}). Is one "
+        raise HTTPException(500, f"{name} couldn't be deleted ({e.strerror or type(e).__name__}). Is one "
                                  "of its files open in another program?")
-    for job_id in [k for k, j in jobs.items() if j["subject_id"] == subject_id]:
-        jobs.pop(job_id, None)
+    library.forget(subject_id)
     forget_index(subject_id)
     log.info(f"Subject {subject_id} was deleted (kept in {kept}).")
-    return {"deleted": subject["name"], "kept_in": str(kept)}
-
-
-@app.put("/api/subjects/{subject_id}/topic")
-def edit_topic(subject_id: str, body: TopicEdit):
-    _subject_or_404(subject_id)
-    try:
-        topic, _, _ = store.set_topic(subject_id, body.module, body.topic, body.status, body.note,
-                                      section=body.section)
-        return topic
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.post("/api/subjects/{subject_id}/import-topics")
-async def import_topics(subject_id: str, file: UploadFile = File(...)):
-    await asyncio.to_thread(_subject_or_404, subject_id)
-    suffix = Path(file.filename or "").suffix.lower()
-    data = await file.read()
-
-    def read_in() -> dict:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / f"tracker{suffix}"
-            path.write_bytes(data)
-            try:
-                rows = read_tracker(path)
-            except ValueError as e:
-                raise HTTPException(400, str(e))
-        return {"added": store.import_topics(subject_id, rows), "rows": len(rows)}
-    return await asyncio.to_thread(read_in)
-
-
-FAILED_JOB_SHOWN_S = 15 * 60  # a file that couldn't be read stays listed this long, unless dismissed sooner
-SCAN_KEPT_S = 12 * 3600       # a scanned file waits this long to be read by Claude before its copy is dropped
-_INCOMING = ".incoming-"      # a file being read in is kept under this prefix until it has become a material
-_JOB_SHOWN = ("id", "subject_id", "name", "status", "error", "pages", "read", "estimate", "can_read", "stop")
-
-
-def _shown(job: dict) -> dict:
-    return {k: job[k] for k in _JOB_SHOWN if k in job}
-
-
-def _drop_job(job_id: str) -> None:
-    """Forget a job, and the working copy of its file if one was being kept for it."""
-    job = jobs.pop(job_id, None)
-    kept = job and job.get("incoming")
-    if kept:
-        _incoming.discard(kept)
-        with contextlib.suppress(OSError):
-            Path(kept).unlink()
-
-
-def _open_jobs(subject_id: str) -> list[dict]:
-    """Files still being read in, scanned ones waiting for (or being given) a reading by Claude, and recent
-    ones that couldn't be read. (Finished ones are simply materials.)"""
-    now = time.time()
-    for job_id, j in list(jobs.items()):
-        if j["status"] in ("error", "scanned") and now - j["since"] > (SCAN_KEPT_S if j.get("incoming") else FAILED_JOB_SHOWN_S):
-            _drop_job(job_id)
-    return [_shown(j) for j in jobs.values() if j["subject_id"] == subject_id]
-
-
-def _clear_abandoned_uploads(subject_id: str) -> None:
-    """Files a restart caught half-way through being read in: nothing will ever pick them up again. And
-    scanned files' part-read pages that nobody came back to for a month."""
-    for path in store.uploads_dir(subject_id).glob(f"{_INCOMING}*"):
-        if str(path) not in _incoming:
-            with contextlib.suppress(OSError):
-                path.unlink()
-    ingest.clear_old_partials(subject_id)
-
-
-@app.post("/api/subjects/{subject_id}/materials")
-async def upload_materials(subject_id: str, files: list[UploadFile] = File(...)):
-    await asyncio.to_thread(_subject_or_404, subject_id)
-    folder = await asyncio.to_thread(store.uploads_dir, subject_id)
-    await asyncio.to_thread(_clear_abandoned_uploads, subject_id)
-    started = []
-    for f in files:
-        name = Path(f.filename or "upload").name
-        # A name made only of dots ("..") would point at a folder, not a file.
-        safe = re.sub(r"[^\w.\- ]+", "_", name).strip(" .") or "upload"
-        dest = folder / safe
-        if str(dest) in _ingesting:
-            raise HTTPException(409, f"{name} is still being processed. Wait for it to finish before adding it again.")
-        for old_id, old in list(jobs.items()):
-            if old["subject_id"] == subject_id and old.get("dest") == str(dest):
-                if old["status"] == "reading":
-                    raise HTTPException(409, f"Claude is still reading {name}. Stop that first, or wait for it to finish.")
-                _drop_job(old_id)  # the new copy takes the place of the one that was waiting to be read
-        job_id = uuid.uuid4().hex[:8]
-        # Under a working name first: the original of a material the subject already has (a file of the
-        # same name) is replaced only once the new copy has been read in successfully.
-        incoming = folder / f"{_INCOMING}{job_id}-{safe}"
-        _ingesting.add(str(dest))
-        _incoming.add(str(incoming))
-
-        def copy(src=f.file, incoming=incoming) -> None:
-            with incoming.open("wb") as out:  # in pieces: a big textbook never sits in memory whole
-                shutil.copyfileobj(src, out, 1024 * 1024)
-        try:
-            await asyncio.to_thread(copy)
-        except Exception:
-            _ingesting.discard(str(dest))
-            _incoming.discard(str(incoming))
-            with contextlib.suppress(OSError):
-                incoming.unlink()
-            raise
-        jobs[job_id] = {"id": job_id, "subject_id": subject_id, "name": name, "status": "processing"}
-        started.append(_shown(jobs[job_id]))
-        _spawn(_run_ingest(job_id, subject_id, incoming, dest, name))
-    return started
-
-
-async def _run_ingest(job_id: str, subject_id: str, incoming: Path, dest: Path, name: str) -> None:
-    def read_in() -> None:
-        ingest_file(subject_id, incoming, name, stored_as=dest)
-        os.replace(incoming, dest)
-
-    kept = False
-    try:
-        async with _ingest_slots:
-            try:
-                await asyncio.to_thread(read_in)
-                jobs.pop(job_id, None)  # it is a material now; nothing more to say about it
-            except ScannedPdf as e:
-                # Pictures of pages: the app has nothing to read. Claude can read them, but that costs money,
-                # so the file waits here with an estimate until the learner says to go ahead.
-                digest = await asyncio.to_thread(ingest.file_digest, incoming)
-                done, _ = await asyncio.to_thread(ingest.load_partial, subject_id, digest)
-                read = len([n for n in done if 1 <= n <= e.pages])  # from a reading that was cut short
-                # (Only Claude: these requests carry the PDF's pages themselves.)
-                jobs[job_id].update(status="scanned", since=time.time(), pages=e.pages, read=read,
-                                    can_read=not other.active(),
-                                    estimate=None if other.active() else reader.estimate(e.pages - read),
-                                    incoming=str(incoming), dest=str(dest))
-                kept = True
-            except Exception as e:  # noqa: BLE001 - whatever it was, the learner is told and the server carries on
-                if not isinstance(e, ValueError):  # a ValueError is the file's fault and says so itself
-                    log.exception(f"Reading a material in failed ({type(e).__name__}) for subject {subject_id}")
-                jobs[job_id].update(status="error", since=time.time(), error=(
-                    str(e) if isinstance(e, ValueError) else
-                    f"{name}: couldn't be read in ({type(e).__name__}). The details are in the server log."))
-                with contextlib.suppress(OSError):
-                    incoming.unlink()
-    finally:
-        _ingesting.discard(str(dest))
-        if not kept:
-            _incoming.discard(str(incoming))
-
-
-def _claude_problem(e: Exception) -> str:
-    """Why a request to Claude outside a session didn't work, in words for the learner."""
-    if isinstance(e, reader.ReaderError):
-        return str(e)
-    if isinstance(e, other.OtherError):
-        return _other_problem(e)
-    if isinstance(e, anthropic.APIConnectionError):
-        return "Couldn't reach Claude. Check the connection."
-    if isinstance(e, anthropic.APIStatusError):
-        log.error(f"Claude API error {e.status_code} (request {getattr(e, 'request_id', None) or 'unknown'}): {e.message}")
-        if _no_credit(e):
-            return NO_CREDIT
-        if e.status_code in (401, 403):
-            return _key_help(rejected=True)
-        return ("Claude is busy or had a hiccup." if e.status_code >= 500 or e.status_code == 429 else
-                f"Claude couldn't take the request (error {e.status_code}). The details are in the server log.")
-    if "authentication method" in str(e):
-        return _key_help(rejected=False)
-    log.error(f"A request to Claude failed ({type(e).__name__})", exc_info=e)
-    return f"Something went wrong ({type(e).__name__}). The details are in the server log."
-
-
-@app.post("/api/subjects/{subject_id}/jobs/{job_id}/read")
-async def read_scanned_file(subject_id: str, job_id: str):
-    """Have Claude read a scanned file's pages. The learner asked for this after seeing the estimate."""
-    job = jobs.get(job_id)
-    if (not job or job["subject_id"] != subject_id or not job.get("can_read")
-            or job["status"] not in ("scanned", "error")):
-        raise HTTPException(404, "That file is no longer waiting to be read. Add it again.")
-    if other.active():
-        raise HTTPException(409, reader.ONLY_CLAUDE)
-    job.update(status="reading", stop=False)
-    job.pop("error", None)
-    _spawn(_run_reading(job_id))
-    return _shown(job)
-
-
-async def _run_reading(job_id: str) -> None:
-    job = jobs[job_id]
-    subject_id, name, count = job["subject_id"], job["name"], job["pages"]
-    incoming, dest = Path(job["incoming"]), Path(job["dest"])
-
-    def waiting(status: str, **more) -> None:
-        left = count - job.get("read", 0)
-        job.update(status=status, since=time.time(), stop=False, estimate=reader.estimate(left), **more)
-
-    try:
-        info = await reader.read_scan(
-            subject_id, incoming, name, count, stored_as=dest,
-            progress=lambda read: job.update(read=read), should_stop=lambda: bool(job.get("stop")),
-            after_save=lambda: os.replace(incoming, dest))
-        if info is None:  # stopped by the learner: it waits, as before, to be carried on or dismissed
-            waiting("scanned")
-            return
-        jobs.pop(job_id, None)  # it is a material now
-        _incoming.discard(str(incoming))
-    except Exception as e:  # noqa: BLE001 - the learner is told, and what was read is kept
-        read = job.get("read", 0)
-        kept = (f" The {read} page{'s' if read != 1 else ''} already read {'are' if read != 1 else 'is'} kept: "
-                "trying again carries on from there.") if read else ""
-        waiting("error", error=f"{name}: {_claude_problem(e).removeprefix(name + ': ')}{kept}")
-
-
-@app.delete("/api/subjects/{subject_id}/jobs/{job_id}")
-async def dismiss_job(subject_id: str, job_id: str):
-    """Take a file that couldn't be read in, or a scanned one that is waiting, off the list. For one Claude is
-    reading, stop after the pages now on their way; it then waits to be carried on or dismissed."""
-    job = jobs.get(job_id)
-    if job and job["subject_id"] == subject_id:
-        if job["status"] == "reading":
-            job["stop"] = True
-        elif job["status"] in ("error", "scanned"):
-            # Pages Claude has already read stay on disk for a month: adding the file again carries on.
-            _drop_job(job_id)
-    return {"ok": True}
-
-
-@app.delete("/api/subjects/{subject_id}/materials/{material_id}")
-def remove_material(subject_id: str, material_id: str):
-    _subject_or_404(subject_id)
-    try:
-        store.delete_material(subject_id, material_id)
-    except KeyError:
-        raise HTTPException(404, "No such material")
-    return {"ok": True}
-
-
-@app.delete("/api/subjects/{subject_id}/ideas/{idea_id}")
-def remove_idea(subject_id: str, idea_id: str):
-    _subject_or_404(subject_id)
-    try:
-        store.delete_idea(subject_id, idea_id)
-    except KeyError:
-        raise HTTPException(404, "No such idea")
-    return {"ok": True}
-
-
-@app.get("/api/subjects/{subject_id}/ideas.md")
-def ideas_file(subject_id: str):
-    """A book club's writing ideas as one Markdown file, to take into a writing app."""
-    _subject_or_404(subject_id)
-    text = store.ideas_markdown(subject_id)
-    return Response(text, media_type="text/markdown; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{subject_id}-writing-ideas.md"',
-                             "Cache-Control": "no-store"})
-
-
-# ---------------------------------------------------------------------------
-# The course map (course.json), which a plan is built from
-# ---------------------------------------------------------------------------
-
-
-class CourseText(BaseModel):
-    text: str = Field(max_length=2_000_000)
-
-
-class CourseDraft(BaseModel):
-    source: str = Field(default="", max_length=400_000)
-    material_id: str | None = None
-
-
-def _course_report(text: str) -> tuple[dict | None, dict]:
-    """(the course map if the text is one the planner can use, what to tell the learner about it)."""
-    try:
-        course = json.loads(text)
-    except ValueError as e:
-        return None, {"errors": [f"This isn't valid JSON yet: {e}."], "warnings": [], "summary": ""}
-    errors, warnings = plan.check_course(course)
-    return (None if errors else course), {"errors": errors, "warnings": warnings,
-                                          "summary": "" if errors else plan.course_summary(course)}
-
-
-@app.get("/api/subjects/{subject_id}/course")
-def get_course(subject_id: str):
-    _subject_or_404(subject_id)
-    text = plan.course_text(subject_id)
-    exists = bool(text.strip())
-    report = _course_report(text)[1] if exists else {"errors": [], "warnings": [], "summary": ""}
-    return {"exists": exists, "text": text, **report, "has_plan": plan.load_plan(subject_id) is not None}
-
-
-@app.put("/api/subjects/{subject_id}/course")
-def put_course(subject_id: str, body: CourseText, check: bool = False):
-    """Save the course map, or with ?check=1 only say what is wrong with it. One the planner can't use is
-    never saved: the answer lists what to fix."""
-    _subject_or_404(subject_id)
-    course, report = _course_report(body.text)
-    if course is None or check:
-        return {"saved": False, **report}
-    plan.save_course_text(subject_id, body.text)
-    return {"saved": True, **report, "has_plan": plan.load_plan(subject_id) is not None}
-
-
-def _material_outline(rec: dict) -> str:
-    """What a material says about how its course is laid out: its contents page and its running headers."""
-    lines = [f"From the study material {rec['name']} ({rec['page_count']} pages)."]
-    if rec.get("contents"):
-        lines += ["Its contents page:", rec["contents"]]
-    sections = [s for s in rec.get("sections") or [] if s.get("label")][:400]
-    if sections:
-        lines += ["Its running page headers, with the pages each covers:"]
-        lines += [f"- {s['label']} (pages {s['start']} to {s['end']})" for s in sections]
-    return "\n".join(lines)
-
-
-@app.post("/api/subjects/{subject_id}/course/draft")
-async def draft_course(subject_id: str, body: CourseDraft):
-    """Have Claude draft a course map from the course's own description. Nothing is saved: the draft goes
-    back to the page for the learner to check, correct and save."""
-    await asyncio.to_thread(_subject_or_404, subject_id)
-    parts = [body.source.strip()] if body.source.strip() else []
-    if body.material_id:
-        # The contents page and running headers are all it needs: not the pages themselves.
-        records = await asyncio.to_thread(store.material_summaries, subject_id)
-        rec = next((r for r in records if r["id"] == body.material_id), None)
-        if rec is None:
-            raise HTTPException(404, "No such material")
-        parts.append(_material_outline(rec))
-    if not parts:
-        raise HTTPException(400, "Paste the course's contents page or syllabus, or choose a material, to draft from.")
-    try:
-        course, left_out, usage = await reader.draft_course("\n\n".join(parts))
-    except Exception as e:  # noqa: BLE001 - the learner is told why
-        raise HTTPException(422 if isinstance(e, reader.ReaderError) else 502, _claude_problem(e))
-    text = json.dumps(course, indent=2, ensure_ascii=False)
-    return {"text": text, "note": left_out, "cost": round(usage["cost"], 4), **_course_report(text)[1]}
+    return {"deleted": name, "kept_in": str(kept)}
 
 
 # ---------------------------------------------------------------------------
@@ -1230,18 +601,96 @@ async def draft_course(subject_id: str, body: CourseDraft):
 # ---------------------------------------------------------------------------
 
 
-class NewSession(BaseModel):
+class Reply:
+    """What a turn has sent the page so far. It is kept until the next turn begins, so a page that lost the connection, or was
+    reloaded in the middle, can follow on from where it was; and the same message arriving twice is answered once."""
+
+    def __init__(self, turn_id: str = "", kind: str = "message", text: str = "", replaces: str = "", files: list[str] = ()):
+        self.id, self.kind, self.text, self.replaces, self.files = turn_id, kind, text, replaces, files
+        self.events: list[dict | None] = []  # (None: one that a later one has made needless)
+        self.over = self.failed = self.begun = self.stopped = False
+        self.task: asyncio.Task | None = None
+        self._news = asyncio.Event()
+
+    def add(self, event: dict) -> None:
+        if event["type"] in ("board_draft", "board"):  # each draft of a board holds all of it so far
+            for i in range(len(self.events) - 1, -1, -1):
+                old = self.events[i]
+                if old and old["type"] == "board_draft" and old["id"] == event.get("id"):
+                    self.events[i] = None
+                    break
+        self.events.append(event)
+        self._tell()
+
+    def close(self) -> None:
+        self.over = True
+        self._tell()
+
+    def reopen(self) -> None:
+        """The turn failed and is tried again: a page that has followed it so far goes on from there."""
+        self.events = [e if e and e["type"] not in ("error", "done") else None for e in self.events]
+        self.over = self.failed = False
+
+    def _tell(self) -> None:
+        news, self._news = self._news, asyncio.Event()
+        news.set()
+
+    async def follow(self, after: int = 0):
+        """The events from number `after` on, as (number, event), until the reply is over. (None, None) now and then while
+        there is nothing: to keep the line open."""
+        n = max(0, after)
+        while True:
+            while n < len(self.events):
+                if self.events[n] is not None:
+                    yield n, self.events[n]
+                n += 1
+            if self.over:
+                return
+            news = self._news
+            try:
+                await asyncio.wait_for(news.wait(), KEEP_ALIVE_S)
+            except asyncio.TimeoutError:
+                yield None, None
+
+
+KEEP_ALIVE_S = 15   # the longest a reply's stream stays silent: after this it sends a comment line
+
+
+class NewSession(Sent):
     subject_id: str
     focus: str = ""
     task_id: str | None = None
+    page: str = Field("", max_length=40)  # the page that starts it: see _held_by
+    fresh: bool = False  # start a new one although one is open in this subject (that one is then closed)
 
 
-class Turn(BaseModel):
-    kind: str = "message"  # start | message | end | app (a note from the app) | resume (the app reopened)
+KINDS = ("start", "message", "wrap", "end", "quiet", "app", "resume", "retry")
+
+
+class Turn(Sent):
+    # start | message | wrap (sum up, then end) | end | quiet (nothing more has come since the tutor chose to listen) | app (a
+    # note from the app) | resume (the app reopened) | retry
+    kind: str = "message"
     text: str = ""
     interrupted_after: str = ""
     files: list[str] = []  # ids of files attached to this message (uploaded first with POST .../files)
     overlapped: bool = False  # said while the tutor's reply was on its way, before they could hear it
+    # The page's name for this turn. Sending the same turn again (the connection dropped, or the reply failed) carries on with
+    # it: what was already sent isn't sent twice, and what was said isn't heard twice.
+    id: str = Field("", max_length=60)
+    after: int = 0      # how many of its reply's events the page has had
+    silence: int = 0    # for `quiet`: how many seconds it has been
+    # The turns this one carries on from, by their names, the last one first: they went on talking before they heard any of the
+    # reply. (All of them: some may never have begun, if the server was restarted meanwhile.) Then `text` is all of what they
+    # said, and `added` the part that is new.
+    replaces: str = ""
+    added: str = ""
+    # For the transcript only, to see afterwards how the talking went: what sent the message (a pause, Enter, a tap...); and of
+    # the reply before it, how much had been heard, and how many seconds after their last word its first sound came.
+    via: str = Field("", max_length=20)
+    heard: float | None = None
+    waited: float | None = None
+    page: str = Field("", max_length=40)
 
 
 async def _session(session_id: str) -> TutorSession:
@@ -1250,30 +699,92 @@ async def _session(session_id: str) -> TutorSession:
         # The server restarted since this session began (a cloud host stops idle servers): pick it back up.
         s = await asyncio.to_thread(TutorSession.restore, session_id)
         if s is None:
+            if (await asyncio.to_thread(store.find_transcript, session_id))[0]:
+                await asyncio.to_thread(upkeep.close_damaged)  # its entry among the past sessions needn't wait for the next start
+                raise HTTPException(404, "This session can't be carried on: its file is damaged. What was said is still there, "
+                                         "under past sessions. Start a new session.")
             raise HTTPException(404, "Session not found. Start a new session.")
         s = _adopt(s)
+        await asyncio.to_thread(s.warm)
     return s
 
 
-STALE_MESSAGE = "This session was left open for hours, so it has been closed and its summary saved. Start a new one."
-KEEP_ALIVE_S = 15  # the longest a reply's stream stays silent: after this it sends a comment line
+STALE_MESSAGE = "This session was left open for hours, so it is being closed and its notes saved. Start a new one."
+CLOSING_MESSAGE = "This session has been closed; its summary is still to be written. Start a new one."
+IN_USE_S = 120  # how long after its last sign of life a session counts as in use on the device that has it
+
+
+def _held_by(s: TutorSession, page: str) -> None:
+    """Refuse a page that no longer has the session: it has been carried on in another tab or on another device since,
+    and two pages in one session would both listen and both speak."""
+    if page and _held.setdefault(s.id, page) != page:
+        raise HTTPException(409, {"moved": True, "message": "This session is being carried on in another window or on another "
+                                                            "device."})
+
+
+def _open_sessions(subject_id: str | None = None) -> list[dict]:
+    """The sessions a page can offer to carry on, the latest first: open, not left for hours, with something said in them.
+    (Looking doesn't bring one into the server's memory.)"""
+    found = []
+    for subject in store.list_subjects():
+        if subject_id and subject["id"] != subject_id:
+            continue
+        try:
+            ids = {*memory.open_sessions(subject["id"])[-3:],
+                   *(s.id for s in list(sessions.values()) if s.subject_id == subject["id"])}
+        except store.DamagedFile:
+            continue  # the page says so itself, when it opens that subject
+        for i in ids:
+            s = sessions.get(i) or TutorSession.restore(i)
+            if s is None or s.ended or s.closing or _stale(s) or not s.said():
+                continue
+            found.append({"session_id": s.id, "subject_id": s.subject_id, "subject": subject.get("name", ""),
+                          "started": s.started, "last_active": s.last_active, "clock": s.clock(),
+                          "about": s.about, "last_line": s.last_line()})
+    return sorted(found, key=lambda x: -x["last_active"])
+
+
+@app.get("/api/sessions/open")
+def open_sessions(subject_id: str | None = None):
+    return _open_sessions(subject_id)
 
 
 @app.get("/api/sessions/{session_id}")
-async def session_state(session_id: str):
-    """The conversation so far, for a page that was reloaded (or a phone that dropped it) mid-session."""
+async def session_state(session_id: str, page: str = "", was: str | None = None):
+    """The conversation so far, for a page that was reloaded (or a phone that dropped it) mid-session, or that carries on a
+    session from another device: from now on the session is with that page. A reply that is being written isn't waited for:
+    the page is told which turn it answers, and asks for that one again.
+    was: the page that had it before in the same browser, and is gone, when a page is only opened again. A session that another
+    device has been in just now stays there, until it is asked for."""
     s = await _session(session_id)
-    if not s.ended and _stale(s):
-        _spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
-        return {"session_id": s.id, "subject_id": s.subject_id, "ended": True, "stale": True, "history": []}
+    if (was is not None and not s.ended and _held.get(s.id, was) not in (was, page)
+            and time.time() - s.last_active < IN_USE_S):
+        return {"session_id": s.id, "subject_id": s.subject_id, "ended": False, "elsewhere": True}
+    if not s.ended and (s.closing or _stale(s)):
+        if not s.closing:
+            spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
+        return {"session_id": s.id, "subject_id": s.subject_id, "ended": True, "stale": True, "history": [],
+                "message": CLOSING_MESSAGE if s.closing else STALE_MESSAGE}
     if not s.ended:
         s.last_active = time.time()
-    lock = _lock_for(s.id)
-    await _wait_for_reply(lock, 90)
-    busy = lock.locked()
-    history = [] if s.ended else await asyncio.to_thread(s.history)
-    out = {"session_id": s.id, "subject_id": s.subject_id, "ended": s.ended, "busy": busy,
-           "history": history, "usage": s.usage, "clock": s.clock()}
+        if page:
+            _held[s.id] = page
+    reply, turn, history = replies.get(s.id), None, []
+    if reply and reply.id and not reply.over:
+        files = await asyncio.to_thread(lambda: [attachments.load(s.subject_id, s.id, f) for f in reply.files])
+        turn = {"id": reply.id, "kind": reply.kind, "text": reply.text, "files": [attachments.public(m) for m in files if m],
+                "replaces": reply.replaces}
+    if turn is None and not _lock_for(s.id).locked():
+        turn = s.unanswered()
+    if not s.ended:
+        # Without the message being answered: that goes with the turn, whose reply is still to come.
+        before = s.begins(turn["id"], *turn.get("replaces", "").split()) if turn else None
+        history = await asyncio.to_thread(s.history, before)
+    out = {"session_id": s.id, "subject_id": s.subject_id, "about": s.about, "ended": s.ended, "busy": _lock_for(s.id).locked(), "turn": turn,
+           "history": history, "usage": s.usage, "clock": s.clock(), "tally": tally_event(s.tools.tally),
+           "listened": len(s.listened())}
+    if s.ended:
+        out["recap"] = await asyncio.to_thread(s.recap)
     _forget(s)  # an ended one was read back from disk only to say so
     return out
 
@@ -1282,8 +793,7 @@ async def session_state(session_id: str):
 async def attach_files(session_id: str, files: list[UploadFile] = File(...)):
     """Store files the learner attaches to their next message. Problems come back per file, in plain words."""
     s = await _session(session_id)
-    if s.ended:
-        raise HTTPException(409, "This session has ended.")
+    _still_open(s)
     saved, errors = [], []
     for f in files[:attachments.MAX_PER_MESSAGE]:
         data = await f.read(attachments.MAX_FILE_BYTES + 1)
@@ -1303,21 +813,63 @@ async def attach_files(session_id: str, files: list[UploadFile] = File(...)):
 async def attached_file(session_id: str, file_id: str):
     s = await _session(session_id)
     meta = await asyncio.to_thread(attachments.load, s.subject_id, s.id, file_id)
+    _forget(s)  # (looking back at a session that ended long ago read it back from disk)
     if meta is None:
         raise HTTPException(404, "No such attachment.")
     return FileResponse(meta["path"], media_type=meta["media_type"], filename=meta["name"],
                         content_disposition_type="inline")
 
 
+@app.post("/api/sessions/{session_id}/files/{file_id}/keep")
+async def keep_attached_file(session_id: str, file_id: str):
+    """Add a file from the conversation to the subject's materials. Answers with the job of reading it in."""
+    s = await _session(session_id)
+
+    def keep() -> dict:
+        meta = attachments.load(s.subject_id, s.id, file_id)
+        if meta is None:
+            raise HTTPException(404, "No such attachment.")
+        try:
+            return library.take_in(s.subject_id, Path(meta["path"]), meta["name"])
+        except library.Unreadable as e:
+            raise HTTPException(400, str(e)) from None
+    try:
+        return await asyncio.to_thread(keep)
+    finally:
+        _forget(s)
+
+
 @app.post("/api/sessions")
 async def new_session(body: NewSession):
-    await asyncio.to_thread(_subject_or_404, body.subject_id)
-    s = _adopt(await asyncio.to_thread(TutorSession, body.subject_id, body.focus, body.task_id))
-    return {"session_id": s.id, "clock": s.clock()}
+    """Start a session. A subject has one at a time: with one open already, the page is told, to offer carrying it on."""
+    await asyncio.to_thread(subject_or_404, body.subject_id)
+    async with _begin_lock:
+        if not body.fresh:
+            already = await asyncio.to_thread(_open_sessions, body.subject_id)
+            if already:
+                raise HTTPException(409, {"open": already[0], "message": "A session is already open in this subject."})
+        await _close_earlier(body.subject_id)
+        s = _adopt(await asyncio.to_thread(TutorSession, body.subject_id, body.focus, body.task_id))
+        if body.page:
+            _held[s.id] = body.page
+    return {"session_id": s.id, "clock": s.clock(), "about": s.about}
 
 
-class Pause(BaseModel):
+def _still_open(s: TutorSession) -> None:
+    """Refuse to go on with a session that has ended, or is being closed."""
+    if s.ended:
+        _forget(s)
+        raise HTTPException(409, "This session has ended.")
+    if s.closing:
+        raise HTTPException(409, CLOSING_MESSAGE)
+    if _stale(s):
+        spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
+        raise HTTPException(409, STALE_MESSAGE)
+
+
+class Pause(Sent):
     paused: bool
+    page: str = Field("", max_length=40)
 
 
 async def _save_when_free(s: TutorSession) -> None:
@@ -1332,17 +884,14 @@ async def pause_session(session_id: str, body: Pause):
     """Pause the session (its clock stops) or carry on with it. Answers at once, even while the tutor is
     part-way through a reply: that reply still finishes, and is there when the learner comes back."""
     s = await _session(session_id)
-    if s.ended:
-        raise HTTPException(409, "This session has ended.")
-    if _stale(s):
-        _spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
-        raise HTTPException(409, STALE_MESSAGE)
+    _still_open(s)
+    _held_by(s, body.page)
     s.last_active = time.time()
     if await (s.pause() if body.paused else s.carry_on()):
         # A hosted server may be stopped during a long pause, so the clock goes to disk before this answers.
         # While a reply is being written that waits for it (the reply's own save usually carries it already).
         if _lock_for(s.id).locked():
-            _spawn(_save_when_free(s))
+            spawn(_save_when_free(s))
         else:
             await _save_when_free(s)
     return {"session_id": s.id, "clock": s.clock()}
@@ -1350,84 +899,150 @@ async def pause_session(session_id: str, body: Pause):
 
 @app.post("/api/sessions/{session_id}/turn")
 async def session_turn(session_id: str, body: Turn):
+    if body.kind not in KINDS:
+        raise HTTPException(400, f"kind must be one of: {', '.join(KINDS)}")
     s = await _session(session_id)
-    if s.ended:
-        raise HTTPException(409, "This session has ended.")
-    if body.kind not in ("start", "message", "end", "app", "resume", "retry"):
-        raise HTTPException(400, "kind must be start, message, end, app, resume or retry")
-    if _stale(s):
-        _spawn(_close_session(s.id, IDLE_NOTE, only_if_stale=True))
-        raise HTTPException(409, STALE_MESSAGE)
-    s.last_active = time.time()  # before the turn waits its turn, so the idle sweep leaves it alone
-    kind, text = body.kind, body.text
-    has_plan = await asyncio.to_thread(plan.load_plan, s.subject_id) is not None
-    if kind == "resume":
-        kind = "app"
-        text = (await asyncio.to_thread(today.resume_note, s.subject_id) if has_plan else
-                "[App: the learner reopened the app and is back. Re-orient them in one sentence and carry on.]")
-    elif kind == "start" and has_plan and not text.strip():
-        # The day's own session (the one /api/today/begin hands out) opens with today's steps and the one to
-        # do now. A session started for a focus or a single plan item keeps the ordinary opening.
-        day = await asyncio.to_thread(today.day_session, s.subject_id)
-        if day.get("session_id") == s.id:
-            kind, text = "app", await asyncio.to_thread(today.start_note, s.subject_id)
+    reply = replies.get(s.id)
+    same = reply is not None and bool(body.id) and reply.id == body.id
+    # The turn that takes its place was here first, with all of its words: both had waited for the server to start.
+    overtaken = reply is not None and body.id in reply.replaces.split() and s.turn_id != body.id
+    if overtaken or (same and not (reply.over and reply.failed)):
+        # The page lost the connection, or was reloaded: it follows the reply from where it was.
+        if s.ended:
+            _forget(s)
+        else:
+            _held_by(s, body.page)
+        return _stream(reply, 0 if overtaken else body.after)
+    # Known although there is no reply to follow: it failed, or the server was restarted since. What was said is in the
+    # history already, so it is answered from there. (Not in the history: it never got that far, and is taken as new.)
+    known = bool(body.id) and s.turn_id == body.id
+    if not (known and s.ended):
+        _still_open(s)
+    _held_by(s, body.page)
+    if body.kind != "quiet":
+        s.last_active = time.time()  # before the turn waits its turn, so the idle sweep leaves it alone
 
-    queue: asyncio.Queue = asyncio.Queue()
-    lock = _lock_for(s.id)  # taken now: the session may leave memory (see _forget) before this turn starts
+    if reply and reply.id in body.replaces.split() and not reply.over and s.can_undo(reply.id):
+        reply.task.cancel()  # nobody will hear that reply: no need to wait for the rest of it
+    if same:
+        reply.reopen()
+    else:
+        reply = replies[s.id] = Reply(body.id, body.kind, body.text, body.replaces, body.files[:attachments.MAX_PER_MESSAGE])
+        if body.after:
+            # What the page has of this reply is from before the server was restarted: it is sent from the beginning. (Its events are
+            # numbered on from there: a page whose line drops again before the first of them asks for them by the old number.)
+            reply.events = [None] * body.after
+            reply.add({"type": "restart"})
+    reply.task = spawn(_answer(s, reply, body, "retry" if known else body.kind, whole=None if same else known))
+    reply.task.add_done_callback(lambda _: reply.over or reply.close())  # (cancelled before it began)
+    return _stream(reply, body.after if same else 0)
 
-    async def produce():
-        # Runs to completion even if the browser disconnects, so the history stays consistent.
-        async with lock:
-            try:
-                if s.ended:  # closed while this turn was waiting (End pressed twice, or the idle sweep)
-                    await queue.put({"type": "error", "retry": False, "message": "This session has ended."})
-                    return
-                async for event in s.turn(kind, text, body.interrupted_after, body.files[:attachments.MAX_PER_MESSAGE],
-                                          overlapped=body.overlapped):
-                    await queue.put(event)
-            except other.OtherError as e:
-                await queue.put({"type": "error", "message": _other_problem(e), **({"retry": False} if e.kind == "key" else {})})
-            except anthropic.AuthenticationError:
-                await queue.put({"type": "error", "retry": False, "message": _key_help(rejected=True)})
-            except anthropic.RateLimitError:
-                await queue.put({"type": "error", "message": "Claude is getting too many requests right now. Wait a few seconds."})
-            except anthropic.APIConnectionError:
-                await queue.put({"type": "error", "message": "Couldn't reach Claude. Check the connection."})
-            except anthropic.APIStatusError as e:
-                # The request id is what Anthropic support asks for.
-                log.error(f"Claude API error {e.status_code} in session {session_id} "
-                          f"(request {getattr(e, 'request_id', None) or 'unknown'}): {e.message}")
-                await queue.put({"type": "error", "message": (
-                    NO_CREDIT if _no_credit(e) else
-                    "Claude had a hiccup and didn't answer." if e.status_code >= 500 else
-                    f"Claude couldn't answer that (error {e.status_code}). The details are in the server log.")})
-            except Exception as e:
-                log.exception(f"Turn failed in session {session_id} ({type(e).__name__})")
-                msg = f"Something went wrong ({type(e).__name__}). The details are in the server log."
-                if "authentication method" in str(e):
-                    msg = _key_help(rejected=False)
-                await queue.put({"type": "error", "retry": "authentication method" not in str(e), "message": msg})
-            finally:
-                await queue.put({"type": "done", "ended": s.ended, "clock": s.clock()})
-                await queue.put(None)
-        _forget(s)  # once the End turn is over, the session needs no place in memory
 
-    _spawn(produce())
+async def _answer(s: TutorSession, reply: Reply, body: Turn, kind: str, whole: bool) -> None:
+    """Answer a turn. It runs to completion even if the page goes away, so the history stays consistent."""
+    try:
+        async with _lock_for(s.id):
+            if s.ended and not whole:  # closed while this turn was waiting (End pressed twice, or the idle sweep)
+                if body.kind != "end":
+                    reply.add({"type": "error", "retry": False, "message": "This session has ended."})
+                return
+            kind, text = await _opening(s, kind, body.text)
+            reply.begun = True
+            about = {k: v for k, v in (("via", body.via), ("heard", body.heard), ("waited", body.waited),
+                                       ("overlapped", body.overlapped), ("cut_off", bool(body.interrupted_after)))
+                     if v not in ("", None, False)}
+            async with contextlib.aclosing(s.turn(
+                    kind, text, body.interrupted_after, body.files[:attachments.MAX_PER_MESSAGE],
+                    overlapped=body.overlapped, turn_id=body.id, replaces=body.replaces, added=body.added,
+                    about=about if kind == "message" else None, whole=whole, silence=body.silence, stopped=reply.stopped)) as events:
+                async for event in events:
+                    reply.add(event)
+    except Exception as e:  # noqa: BLE001 - whatever it is, the page says it in words
+        p = problem(e, f" in session {s.id}")
+        reply.failed = True
+        reply.add({"type": "error", "retry": p.again, "message": p.message})
+    finally:
+        over = {"type": "done", "ended": s.ended, "clock": s.clock()}
+        if s.ended:
+            with contextlib.suppress(Exception):
+                over["recap"] = await asyncio.to_thread(s.recap)
+        reply.add(over)
+        reply.close()
+    _forget(s)  # once the End turn is over, the session needs no place in memory
 
+
+async def _opening(s: TutorSession, kind: str, text: str) -> tuple[str, str]:
+    """How the tutor is told that a session starts, or is picked up again: by the day's plan, where there is one."""
+    if kind == "resume" or (kind == "start" and not text.strip()):
+        if await asyncio.to_thread(plan.plan_path(s.subject_id).exists):
+            if kind == "resume":
+                return "opening", await asyncio.to_thread(today.resume_note, s.subject_id)
+            # The day's own session (the one /api/today/begin hands out) opens with today's steps and the one to
+            # do now. A session started for a focus or a single plan item keeps the ordinary opening.
+            if (await asyncio.to_thread(today.day_session, s.subject_id)).get("session_id") == s.id:
+                return "opening", await asyncio.to_thread(today.start_note, s.subject_id)
+        elif kind == "resume":
+            return "opening", "[App: the learner reopened the app and is back. Re-orient them in one sentence and carry on.]"
+    return kind, text
+
+
+def _stream(reply: Reply, after: int) -> StreamingResponse:
     async def sse():
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), KEEP_ALIVE_S)
-            except asyncio.TimeoutError:
-                # Nothing to send yet (the tutor is thinking, or a tool is slow). A comment line, which the
-                # page skips, keeps a quiet connection from being dropped along the way (a phone's network).
-                yield ": keep-alive\n\n"
-                continue
-            if event is None:
-                break
-            yield f"data: {json.dumps(event)}\n\n"
+        async for n, event in reply.follow(after):
+            # Nothing to send yet (the tutor is thinking, or a tool is slow): a comment line, which the page skips, keeps a
+            # quiet connection from being dropped along the way (a phone's network). A turn without a name comes from a page
+            # of before they had any, left open while the app was updated: it passes over an event that begins with a number.
+            number = f"id: {n}\n" if reply.id else ""
+            yield ": keep-alive\n\n" if event is None else f"{number}data: {json.dumps(event)}\n\n"
 
     return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+class Stop(Sent):
+    turn: str = Field("", max_length=60)
+    page: str = Field("", max_length=40)
+
+
+@app.post("/api/sessions/{session_id}/stop")
+async def stop_reply(session_id: str, body: Stop):
+    """Stop the tutor's reply: what it has said stands, the rest isn't written. (A board it is still drawing, once it has
+    said all it had to say, is let finish.)"""
+    s, reply = sessions.get(session_id), replies.get(session_id)
+    if s is None or reply is None or reply.over or (body.turn and body.turn != reply.id):
+        return {"stopped": False}
+    _held_by(s, body.page)
+    if not reply.begun:
+        reply.stopped = True  # it waits for the one before it: it stops as soon as its turn comes
+    return {"stopped": s.stop() or reply.stopped}
+
+
+@app.post("/api/sessions/{session_id}/overheard")
+async def throw_away(session_id: str, body: Stop):
+    """What the tutor has only listened to since it last spoke wasn't meant for it: all of that goes, from the conversation and
+    from the transcript. Returns the ids of the turns that are gone (also when it is asked again, the answer having been lost)."""
+    s = await _session(session_id)
+    _still_open(s)
+    _held_by(s, body.page)
+    s.last_active = time.time()
+    async with _lock_for(s.id):
+        s.throw_away()
+        await s._log(but_last=True)
+        await s._save()
+    return {"gone": s.overheard}
+
+
+@app.post("/api/sessions/{session_id}/finish")
+async def finish_later(session_id: str, body: Stop):
+    """End the session here and now, although Claude can't be reached: its summary is written later, in the background."""
+    s = await _session(session_id)
+    if not s.ended and not s.closing:
+        _held_by(s, body.page)
+        async with _lock_for(s.id):
+            if not s.ended:
+                s.stop_clock()
+                wait = await s.put_off_closing("ended while Claude couldn't be reached", counts=False, left=True)
+                _close_again_in(s.id, wait)
+    return {"session_id": s.id, "ended": True, "clock": s.clock(), "recap": await asyncio.to_thread(s.recap)}
 
 
 def preflight() -> list[str]:
@@ -1438,7 +1053,7 @@ def preflight() -> list[str]:
     version that was running carries on, instead of a new one that loses every session it tries to save.
     """
     problems = list(config.PROBLEMS)
-    if not _loopback(config.HOST) and not config.HOSTED and not config.OPEN_NETWORK:
+    if not _loopback(config.HOST) and not os.environ.get("K_SERVICE") and not config.OPEN_NETWORK:
         problems.append(f"TUTOR_HOST={config.HOST!r} would let anyone who can reach this computer over the network "
                         "use the tutor and read your materials, progress and transcripts: the app has no login of its "
                         "own. Leave TUTOR_HOST unset to keep it to this computer. (On Cloud Run, Google's sign-in "
@@ -1466,8 +1081,8 @@ def main() -> None:
         for p in problems:
             log.error(p)
         raise SystemExit("Voice Tutor can't start until this is fixed (settings are in the .env file).")
-    print(f"Voice Tutor: open http://{config.HOST}:{config.PORT} in Chrome or Edge", flush=True)
-    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")
+    print(f"Voice Tutor: open http://{config.HOST}:{config.PORT} in Chrome", flush=True)
+    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning", log_config=None)  # (its log: see log.setup)
 
 
 if __name__ == "__main__":

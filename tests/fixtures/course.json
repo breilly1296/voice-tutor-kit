@@ -1,7 +1,7 @@
 {
  "provider": "Summit",
  "version": "2026",
- "notes": "A made-up course used by the tests and as an example of a course map. See docs/using-it.md for what each field means.",
+ "notes": "A made-up course used by the tests and as an example of a course map. See the README for what each field means.",
  "links": {
   "home": "https://learn.example.com/",
   "practice": "https://learn.example.com/practice",

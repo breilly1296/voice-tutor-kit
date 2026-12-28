@@ -51,11 +51,14 @@ COURSE = {
 
 def check_schedule(pl, start):
     by_id = {t["id"]: t for t in pl["tasks"]}
+    long = {(o["date"], o["task"]) for o in pl["long_items"]}
     for iso, entries in pl["schedule"].items():
         d = date.fromisoformat(iso)
         assert d >= start, iso
         used = sum(e["minutes"] for e in entries)
-        assert used <= P.budget(pl, d) + P.OVERRUN_OK or any(by_id[e["task"]].get("pin") for e in entries), (iso, used)
+        # (An item longer than any day near it has a day to itself, and is named.)
+        assert used <= P.budget(pl, d) + P.OVERRUN_OK or any(by_id[e["task"]].get("pin") for e in entries) \
+            or len(entries) == 1 and (iso, entries[0]["task"]) in long, (iso, used)
     # Every open task (except spare weak-area sessions) is fully scheduled when nothing overflows.
     if not pl["overflow_min"]:
         planned = {}
@@ -73,8 +76,10 @@ def check_schedule(pl, start):
     for m in ("U1-M3", "U2-M1", "U2-M2"):
         seq = [first[f"{m}-{k}"] for k in ("videos", "teachback", "mcq", "tbs", "review") if f"{m}-{k}" in first]
         assert seq == sorted(seq), (m, seq)
-        if f"{m}-review" in first:
+        if f"{m}-quiz" in first:
             assert first[f"{m}-quiz"] >= (date.fromisoformat(first[f"{m}-review"]) + timedelta(days=3)).isoformat()
+        elif f"{m}-review" in first:  # too close to the end for it: then it is reported
+            assert f"{m}-quiz" in pl["overflow_tasks"], m
 
 
 async def main():
@@ -214,9 +219,9 @@ async def main():
         P.pack(trial, edge_day)
         return trial
 
-    # The most weekday time with which the made-up course still doesn't fit in six weeks: just short.
-    edge = packed(max(w for w in range(20, 61) if packed(w)["overflow_min"]))
-    assert edge["overflow_min"] >= 120 and edge["short_per_day"] == 5, (edge["weekday_min"], edge["overflow_min"])
+    # The most weekday time with which two hours of the made-up course don't fit in six weeks: just short.
+    edge = packed(max(w for w in range(20, 61) if packed(w)["overflow_min"] >= 120))
+    assert edge["short_per_day"] == 5, (edge["weekday_min"], edge["overflow_min"])
     edge_summary = P.summary(edge, edge_day, days=1)
     assert edge_summary["status"] == "behind" and edge_summary["short_per_day"] == 5
     for told in (P.prompt_block(edge, edge_day), _pace_text(edge_summary)):  # the tutor, at the start and after a tick
@@ -364,7 +369,7 @@ async def main():
     assert P.check_course(plain_course) == ([], [])
     tasks = P.build_tasks(plain_course, 1.25)
     detail = next(t for t in tasks if t["id"] == "Limits-videos")["detail"]
-    assert detail.startswith("The course platform → Ch1 → Limits Limits → Concept Videos (30m at 1×)"), detail
+    assert detail.startswith("The course platform → Ch1 → Limits → Concept Videos (30m at 1×)"), detail
     assert not any("Becker" in t["title"] + t["detail"] for t in tasks)
     store._write(P.course_path(other), plain_course)
     pl = P.build(other, exam.isoformat(), 120, 240, today=start)

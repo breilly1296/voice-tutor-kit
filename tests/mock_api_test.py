@@ -20,7 +20,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
-PORT = 8799
+from ports import free_port
+
+PORT = free_port()
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
     ANTHROPIC_API_KEY="test-key",

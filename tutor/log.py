@@ -13,8 +13,14 @@ import json
 import logging
 import os
 import sys
+import warnings
 
 log = logging.getLogger("tutor")
+
+# What these two say by themselves about the inner faults of a PDF or a workbook names no file, and can quote what is in
+# it. Whoever reads the file says what is wrong with it.
+logging.getLogger("pypdf").setLevel(logging.CRITICAL)
+warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
 
 class _CloudFormatter(logging.Formatter):
@@ -28,7 +34,8 @@ class _CloudFormatter(logging.Formatter):
 
 
 def setup() -> None:
-    """Send the tutor's log to the terminal. Called once, by the server when it starts."""
+    """Send the tutor's log to the terminal, and what the libraries report with it: an error in a request that nothing here
+    was ready for is in the web server's own log. Called once, by the server when it starts."""
     if log.handlers:
         return
     handler = logging.StreamHandler(sys.stderr)
@@ -37,5 +44,6 @@ def setup() -> None:
     else:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
     log.addHandler(handler)
+    logging.getLogger().addHandler(handler)
     log.setLevel(logging.INFO)
     log.propagate = False

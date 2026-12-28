@@ -126,6 +126,16 @@ async def main():
     last = (finish - timedelta(days=1)).isoformat()
     assert pl["schedule"].get(last) and P.day_view(pl, finish - timedelta(days=1))["minutes_left"] > 0, pl["schedule"].get(last)
 
+    # The questions of a chapter before it is talked through, for who wants that; and back again.
+    swapped = P.update_settings(sid, questions_first=True, today=start)
+    ids = [t["id"] for t in swapped["tasks"]]
+    assert ids[:5] == ["Ch01-read", "Ch01-questions", "Ch01-teachback", "Ch01-review", "Ch01-quiz"], ids[:5]
+    said = next(t for t in swapped["tasks"] if t["id"] == "Ch01-teachback")["detail"]
+    assert said.endswith("Start from anything you missed in the chapter's questions: that is where the gaps are."), said
+    assert "Their choice: each chapter's questions first, then its teach-back" in P.prompt_block(swapped, start)
+    assert P.update_settings(sid, questions_first=False, today=start)["tasks"] == pl["tasks"]
+    assert P.build_tasks(guide, 1.0, True) == P.build_tasks(guide, 1.0), "without questions there is nothing to choose"
+
     # Labels: a book's own steps are shown under its title; the rest are the tutor's.
     v = P.day_view(pl, start)
     assert v["entries"][0]["label"] == "Test Book: read" and v["entries"][0]["where"] == P.COURSE, v["entries"][0]
@@ -182,7 +192,7 @@ async def main():
     # The tutor's tools.
     ctx = ToolContext(sid, "sess-1", lambda: None, lambda: 5)
     r = await ctx.run("get_plan", {"days": 2})
-    assert not r.is_error and r.content.startswith(f"Finish the book by {finish.isoformat()}"), r.content[:200]
+    assert not r.is_error and r.content.startswith(f"Finish the book by: {P.long_date(finish)}, {finish.year}, "), r.content[:200]
     r = await ctx.run("set_day_time", {"date": (start + timedelta(days=2)).isoformat(), "minutes": 90})
     assert not r.is_error and "Every chapter's first pass" in r.content and "part reviews" in r.content, r.content
     r = await ctx.run("complete_plan_task", {"task_id": "Ch02-questions", "correct": 9, "total": 10})

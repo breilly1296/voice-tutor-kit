@@ -1,0 +1,128 @@
+/* The course map's own page (#plan/map): its table, and what fills it. */
+.course-page { display: flex; flex-direction: column; gap: var(--s3); }
+.course-page p { max-width: var(--measure); }
+.course-head button { margin-left: calc(-1 * var(--s3)); }
+.course-tools { flex-wrap: wrap; }
+.course-note { padding: var(--s2) var(--s3); border-radius: var(--radius-s); background: var(--warn-soft); }
+#courseTable { display: flex; flex-direction: column; gap: var(--s3); }
+#courseTextBox { display: flex; flex-direction: column; gap: var(--s2); }
+#courseWait { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s3); }
+.course-text { font: var(--t-small)/1.5 Consolas, ui-monospace, monospace; }
+
+.map-top, .map-unit, .map-exams, .map-exam { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s3); }
+.map-top > *, :is(.map-unit, .map-exams, .map-exam) > :not(button) { align-self: stretch; }
+.map-kinds, .map-covers, .map-done, .map-when {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4);
+}
+.map-when { gap: var(--s2) var(--s5); }
+.map-tick { display: inline-flex; align-items: center; gap: var(--s1); cursor: pointer; }
+.map-after { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.map-after, .map-after select { min-width: 0; } /* (a unit's title can be longer than a phone is wide) */
+.map-top .map-cell { max-width: 420px; }
+.map-top details .fields { margin-top: var(--s2); }
+.map-top .fields > label { flex: 1 1 260px; }
+.map-exam { padding-top: var(--s3); border-top: 1px solid var(--line); }
+
+/* A box with its heading over it. In a wide table a column has one heading, at its top. */
+.map-cell { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+.map-cell > span { color: var(--muted); font-size: var(--t-small); white-space: nowrap; }
+.map-cell :is(input, select) { width: 100%; }
+.map-unit .map-head .title input { font-weight: 600; }
+/* A number that a draft had to leave open, and what the plan would stumble over but can be saved. */
+.map-cell input[placeholder="?"]:placeholder-shown, #courseTable [aria-invalid="false"] { border-color: var(--warn); }
+
+/* What to take hold of: six dots. (A finger there drags it instead of the page.) */
+.map-grip {
+  flex: none; width: 20px; height: 36px; cursor: grab; touch-action: none; opacity: .8;
+  background: radial-gradient(circle at 3px 3px, var(--ink-2) 1.6px, transparent 2.2px) center / 7px 7px content-box;
+  padding: 8px 3px 7px;
+}
+.map-grip:hover { opacity: 1; }
+.map-moves { display: flex; flex: none; align-items: center; min-height: 38px; color: var(--ink-2); }
+.dragged { opacity: .45; }
+.map-line { height: 3px; margin: -2px 0; border-radius: 2px; background: var(--accent-text); list-style: none; }
+
+.map-rows { padding: 0; list-style: none; }
+.map-heads, .map-row {
+  display: grid; align-items: center; gap: var(--s1);
+  grid-template-columns: 20px 80px minmax(140px, 3fr) repeat(var(--numbers), minmax(56px, 1fr)) 96px 84px;
+}
+.map-heads { align-items: end; padding-bottom: var(--s1); color: var(--muted); font-size: var(--t-small); line-height: 1.25; }
+.map-row { padding: 2px 0; }
+.map-row .map-cell > span { display: none; }
+.map-row > :is(.map-done, .map-problems) { grid-column: 2 / -1; }
+.map-done { padding: var(--s1) 0 var(--s2); color: var(--ink-2); font-size: var(--t-small); }
+.map-score { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
+.map-score input { width: 64px; }
+/* The unit's and an exam's own line: its boxes stand over those of the modules. */
+.map-head { display: flex; align-items: flex-end; gap: var(--s1); }
+.map-head .code { flex: 0 0 80px; }
+.map-head .minutes { flex: 0 0 88px; }
+.map-head :is(.title, .url) { flex: 1; }
+
+.map-problems, .seen-problems { padding: 0; list-style: none; font-size: var(--t-small); }
+.map-problems:empty { display: none; }
+.map-problems li { padding: var(--s1) 0; color: var(--warn); }
+.map-problems li.error { color: var(--danger); }
+.map-problems button { color: var(--ink); }
+
+/* Whether it is saved, and what to do about that, stays in sight. (The space round the page's text doesn't count for it.) */
+.save-bar {
+  position: sticky; z-index: 10; bottom: calc(-1 * var(--s4)); display: flex; align-items: center; gap: var(--s3);
+  min-height: 62px;
+  margin: 0 calc(-1 * var(--s1)) calc(-1 * var(--s4)); padding: var(--s3) var(--s1);
+  border-top: 1px solid var(--line-strong); background: var(--bg);
+}
+.save-bar button { flex: none; }
+@media (min-width: 701px) and (min-height: 561px) {
+  body:has(#view-plan:not(.hidden) #coursePage:not(.hidden)) > .notices { bottom: 78px; } /* (over that bar, not on it) */
+}
+/* What the keyboard goes to, or what is new, comes into sight above that bar and not behind it. */
+#courseTable :is(input, select, button, .map-part) { scroll-margin-bottom: 116px; }
+
+/* A pasted table, and what was made of it. */
+.wide-dlg { width: min(960px, 100vw - 16px); }
+#pasteSeen { display: flex; flex-direction: column; gap: var(--s3); }
+#pasteSeen .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: var(--s2) var(--s3); }
+#pasteSeen .fields select { width: 100%; }
+.seen { max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-s); }
+.seen table { width: 100%; border-collapse: collapse; font-size: var(--t-small); font-variant-numeric: tabular-nums; }
+.seen :is(th, td) { padding: var(--s1) var(--s2); border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+.seen thead th {
+  position: sticky; top: 0; border-top: none; background: var(--panel-2); color: var(--muted); font-weight: 400;
+}
+.seen-problems li { padding: var(--s1) 0; color: var(--ink-2); }
+#followBody ul { padding-left: var(--s4); }
+
+/* A narrower window: each module is a card, with a heading over every box, and what moves it at the right of its first line. */
+@media (max-width: 899px) {
+  .map-heads { display: none; }
+  .map-row, .map-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s2); }
+  .map-row { padding: var(--s3) 0; border-top: 1px solid var(--line); }
+  .map-row .map-cell > span { display: block; }
+  :is(.map-row, .map-head) > :is(.map-cell, .map-done, .map-problems) { order: 2; }
+  :is(.map-row, .map-head) > .code { order: 0; flex: 0 0 84px; }
+  :is(.map-row, .map-head) > .title { order: 0; flex: 1 1 calc(100% - 260px); }
+  .map-moves { order: 1; margin-left: auto; }
+  .map-row .map-cell:not(.code, .title, .done) { flex: 1 1 72px; max-width: 120px; }
+  .map-row .done { flex: 0 0 112px; }
+  .map-row > :is(.map-done, .map-problems) { flex: 1 0 100%; padding: 0; }
+}
+@media (max-width: 700px) {
+  :is(.map-row, .map-head) > .title { order: 2; flex: 1 0 100%; }
+  .map-head .url { flex: 1 1 200px; }
+  .map-top .fields { flex-direction: column; align-items: stretch; }
+  .map-top .fields > label { flex: none; }
+  .save-bar { bottom: calc(-1 * var(--s3)); margin-bottom: calc(-1 * var(--s3)); min-height: 0; flex-wrap: wrap; }
+  .save-bar p { flex: 1 0 100%; font-size: var(--t-small); }
+}
+@media (max-height: 560px) {
+  .save-bar { position: static; }
+  .seen { max-height: none; }
+}
+@media (pointer: coarse) {
+  .course-text { font-size: 16px; }
+  .map-grip { width: 28px; height: 40px; padding: 10px 7px 9px; }
+  .map-tick { min-height: 40px; }
+  .map-tick input { width: 20px; height: 20px; }
+}

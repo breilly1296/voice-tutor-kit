@@ -1,0 +1,101 @@
+{
+ "subject_id": "bookkeeping-basics",
+ "id": "20261202-190000-aa02",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Look."
+    },
+    {
+     "type": "attachment",
+     "id": "e225661fd1",
+     "name": "a.gif",
+     "kind": "image"
+    },
+    {
+     "type": "attachment",
+     "id": "8c536f5c88",
+     "name": "a.jpg",
+     "kind": "image"
+    },
+    {
+     "type": "attachment",
+     "id": "5f918370a1",
+     "name": "a.png",
+     "kind": "image"
+    },
+    {
+     "type": "attachment",
+     "id": "38c05ab0cc",
+     "name": "ledger.xlsx",
+     "kind": "text"
+    },
+    {
+     "type": "attachment",
+     "id": "e0e9a05e49",
+     "name": "list.csv",
+     "kind": "text"
+    },
+    {
+     "type": "attachment",
+     "id": "907e4c9f9d",
+     "name": "Schön notes.txt",
+     "kind": "text"
+    },
+    {
+     "type": "attachment",
+     "id": "e14be9c1ad",
+     "name": "page.pdf",
+     "kind": "pdf",
+     "pages": 1
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "I see."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "x",
+     "content": [
+      {
+       "type": "attachment",
+       "id": "e225661fd1",
+       "name": "a.gif",
+       "kind": "image"
+      },
+      {
+       "type": "attachment",
+       "id": "8c536f5c88",
+       "name": "a.jpg",
+       "kind": "image"
+      },
+      {
+       "type": "attachment",
+       "id": "5f918370a1",
+       "name": "a.png",
+       "kind": "image"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "usage": {
+  "cost": 0.25,
+  "input": 5
+ },
+ "ended": false
+}

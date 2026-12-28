@@ -20,7 +20,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-PORT = 8797
+from ports import free_port
+
+PORT = free_port()
 os.environ.update(
     TUTOR_DATA_DIR=tempfile.mkdtemp(),
     ANTHROPIC_API_KEY="test-key",
@@ -106,7 +108,12 @@ def acceptable(msgs):
 
 
 async def collect(session, kind, text_=""):
-    return [e async for e in session.turn(kind, text_)]
+    from tutor.session import close_client
+
+    try:
+        return [e async for e in session.turn(kind, text_)]
+    finally:
+        await close_client()  # (each asyncio.run has a loop of its own, and the connections to Claude go with it)
 
 
 def run(session, kind, text_=""):
@@ -145,8 +152,9 @@ def main():
 
     # --- 1. End session fails, then the learner just carries on -------------------------------------------
     s = TutorSession(sid)
-    script[:] = [says("Hello.")]
+    script[:] = [says("Hello."), says("What do you remember about accruals?")]
     run(s, "start")
+    run(s, "message", "Can we go over accrued expenses today")
     script[:] = [FAIL]
     assert fails(s, "end")
     assert not s.ended and s.ending and s.messages[-1]["role"] == "system"
@@ -175,8 +183,9 @@ def main():
 
     # --- 4. The same after a restart in between: the saved session still knows End was pressed --------------
     s = TutorSession(sid)
-    script[:] = [says("Hello again.")]
+    script[:] = [says("Hello again."), says("Go on.")]
     run(s, "start")
+    run(s, "message", "An accrued expense is one you owe and haven't paid")
     script[:] = [FAIL]
     assert fails(s, "end")
     r = TutorSession.restore(s.id)
@@ -340,6 +349,8 @@ def main():
 
     from tutor import config, server as web
 
+    sid = store.create_subject("Reloaded Subject")["id"]  # (the one above has sessions left open, which a new one closes)
+    store.import_topics(sid, [{"section": "P1", "module": "M1 Basics", "topic": "Accrued expenses"}])
     with TestClient(web.app, base_url="http://127.0.0.1:8765", headers={"X-Requested-With": "XMLHttpRequest"}) as c:
         new = c.post("/api/sessions", json={"subject_id": sid}).json()["session_id"]
         script[:] = [([THINKING, tool("show_on_board", {"title": "Q1", "content": "**2 + 2**"}, "toolu_b")], "tool_use"),
@@ -354,6 +365,8 @@ def main():
         assert c.post(f"/api/sessions/{new}/turn", json={"kind": "nonsense"}).status_code == 400
 
         # Left open for hours: it is closed (summary saved) instead of carried on with a stale plan and date.
+        script[:] = [says("Right.")]
+        c.post(f"/api/sessions/{new}/turn", json={"kind": "message", "text": "It is four, I think"})
         live = web.sessions[new]
         live.last_active -= (config.IDLE_CLOSE_HOURS + 1) * 3600
         script[:] = [([THINKING, tool("save_session_summary", {**SUMMARY, "next_start": "After the break"}, "toolu_s2")],
@@ -368,7 +381,11 @@ def main():
         # Once closed, it no longer takes a place in the server's memory (it is all on disk).
         assert new not in web.sessions and new not in web.session_locks
         assert acceptable(last_request())
-        assert "hasn't been back for hours" in last_request()[-4]["content"], last_request()[-4]
+        # Nobody is there: one request, with a note that says so, and no goodbye asked for after it.
+        closing = last_request()
+        assert "hasn't been back for hours" in closing[-2]["content"] and closing[-1]["role"] == "system", closing[-2:]
+        assert "nobody is there" in closing[-1]["content"] and script == [says("Closed.")], (closing[-1], script)
+        script.clear()
         assert store.load_progress(sid)["left_off"]["next_start"] == "After the break"
         gone = c.get(f"/api/sessions/{new}").json()
         assert gone["ended"] and gone["history"] == []
@@ -384,16 +401,10 @@ def main():
             tracker.write_text(whole, encoding="utf-8")
         assert c.get(f"/api/subjects/{sid}").status_code == 200
 
-        # An upload whose name is only dots is handled under a safe name rather than failing the request or
-        # landing outside the uploads folder. (It has no file type, so it is then turned down, and not kept.)
-        up = c.post(f"/api/subjects/{sid}/materials", files=[("files", ("..", b"Accruals come first.", "text/plain"))])
-        assert up.status_code == 200 and up.json()[0]["name"] == "..", up.text
-        for _ in range(100):
-            listed = c.get(f"/api/subjects/{sid}").json()["jobs"]
-            if listed and listed[0]["status"] == "error":
-                break
-            time.sleep(0.05)
-        assert len(listed) == 1 and "unsupported type" in listed[0]["error"], listed
+        # An upload whose name is only dots is turned down before anything is written, in or outside the uploads folder.
+        up = c.post(f"/api/subjects/{sid}/materials", files={"file": ("..", b"Accruals come first.", "text/plain")})
+        assert up.status_code == 400 and "Rename it" in up.json()["detail"]["message"], up.text
+        assert c.get(f"/api/subjects/{sid}").json()["jobs"] == []
         assert list(store.uploads_dir(sid).iterdir()) == [], list(store.uploads_dir(sid).iterdir())
         assert (store.subject_dir(sid) / "subject.json").is_file()
 

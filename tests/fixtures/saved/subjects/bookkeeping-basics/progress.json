@@ -1,0 +1,59 @@
+{
+ "topics": [
+  {
+   "section": "F1",
+   "module": "F1-M1 Cash",
+   "topic": "Petty cash",
+   "status": "Demonstrated",
+   "note": "Alone.",
+   "updated": "2026-12-01"
+  },
+  {
+   "section": "",
+   "module": "Ch. 4 Coûts",
+   "topic": "Fixed",
+   "status": "Not started",
+   "note": ""
+  }
+ ],
+ "left_off": {
+  "next_start": "Start with accruals",
+  "weak_spots": [
+   "sides"
+  ],
+  "open_items": [
+   "read chapter 2"
+  ],
+  "updated": "2026-12-01"
+ },
+ "log": [
+  {
+   "date": "2026-12-01",
+   "session": "20261201-190000-aa01",
+   "modules": [
+    "F1-M1 Cash"
+   ],
+   "summary": "Petty cash."
+  }
+ ],
+ "review": [
+  {
+   "id": "r1",
+   "kind": "question",
+   "ask": "sides",
+   "created": "2026-12-01",
+   "due": "2026-12-24",
+   "step": 0,
+   "tries": []
+  },
+  {
+   "id": "r2",
+   "kind": "open",
+   "ask": "read chapter 2",
+   "created": "2026-12-01",
+   "due": "2026-12-24",
+   "step": 0,
+   "tries": []
+  }
+ ]
+}

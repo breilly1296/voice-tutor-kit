@@ -8,9 +8,11 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
-# Where the settings file is. (TUTOR_ENV_FILE is for the tests, which must not write to the real one.)
-ENV_FILE = Path(os.environ.get("TUTOR_ENV_FILE", "").strip() or ROOT / ".env")
-load_dotenv(ENV_FILE)
+load_dotenv(ROOT / ".env")
+# A key that was piped into a file or a secret store ends in a line break, and no request goes out with one. (The Claude
+# library reads it from here by itself.)
+if key := os.environ.get("ANTHROPIC_API_KEY"):
+    os.environ["ANTHROPIC_API_KEY"] = key.strip()
 
 DATA_DIR = Path(os.environ.get("TUTOR_DATA_DIR", "").strip() or ROOT / "data").resolve()
 WEB_DIR = ROOT / "web"
@@ -48,22 +50,6 @@ def _switch(name: str, default: str = "on") -> bool:
     return _choice(name, default, _ON + _OFF) in _ON
 
 
-# Who answers: Claude, or another provider in its place (tutor/other.py). "openai", "gemini" and "kimi" know
-# their own web address and a model to start with; "other" is any provider or local model server that takes
-# OpenAI-style requests, at TUTOR_OTHER_BASE_URL. All of this is normally set on the page (Settings, API keys).
-PROVIDER = _choice("TUTOR_PROVIDER", "claude", ("claude", "openai", "gemini", "kimi", "other"))
-OTHER_API_KEY = os.environ.get("TUTOR_OTHER_API_KEY", "").strip() or None
-OTHER_BASE_URL = os.environ.get("TUTOR_OTHER_BASE_URL", "").strip().rstrip("/") or None
-OTHER_MODEL = os.environ.get("TUTOR_OTHER_MODEL", "").strip() or None
-# The most one reply may run to on another provider. 0 (the default) leaves it to the provider, whose own
-# limit also covers the model's thinking.
-OTHER_MAX_TOKENS = _whole("TUTOR_OTHER_MAX_TOKENS", 0, 0, 1_000_000)
-if PROVIDER == "other" and not OTHER_BASE_URL:
-    PROBLEMS.append("TUTOR_PROVIDER=other needs TUTOR_OTHER_BASE_URL (the provider's web address, ending in /v1).")
-if PROVIDER == "other" and not OTHER_MODEL:
-    PROBLEMS.append("TUTOR_PROVIDER=other needs TUTOR_OTHER_MODEL (the name of the model to use).")
-
-# Claude's model. (Another provider's is TUTOR_OTHER_MODEL.)
 MODEL = os.environ.get("TUTOR_MODEL", "").strip() or "claude-opus-5-5"
 # The model that reads the pages of a scanned PDF into text, when you ask for that on the Materials tab.
 # A scanned book is hundreds of pages, so this is where a cheaper model saves the most. Empty: the tutor's.
@@ -100,7 +86,7 @@ FILES_API = _switch("TUTOR_FILES_API", "off")
 # every request must then name the workspace to bill, e.g. wrkspc_01AbC...
 WORKSPACE_ID = os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip() or None
 
-# The tutor's voice: ElevenLabs text-to-speech. Without a key the page speaks in one of the browser's free voices.
+# The tutor's voice: ElevenLabs text-to-speech. Without a key the tutor's replies are shown but not spoken.
 ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "").strip() or None
 # eleven_v4_turbo: v4's voice tuned for conversation, at half v4's price; eleven_v4 for the most expressive delivery.
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "").strip() or "eleven_v4_turbo"
@@ -109,9 +95,6 @@ ELEVENLABS_VOICE = os.environ.get("ELEVENLABS_VOICE", "").strip() or None
 ELEVENLABS_BASE_URL = os.environ.get("ELEVENLABS_BASE_URL", "").strip().rstrip("/") or "https://api.elevenlabs.io"
 
 HOST = os.environ.get("TUTOR_HOST", "").strip() or "127.0.0.1"
-# On Cloud Run (which sets K_SERVICE): Google's sign-in stands in front of the app, and its keys come from
-# Secret Manager, so they aren't changed from the page.
-HOSTED = bool(os.environ.get("K_SERVICE"))
 # The app has no login of its own, so it refuses to listen beyond this computer except on Cloud Run (where
 # Google's sign-in stands in front of it) or when this says it is meant (see server.preflight).
 OPEN_NETWORK = _switch("TUTOR_OPEN_NETWORK", "off")
@@ -138,3 +121,22 @@ IDLE_CLOSE_HOURS = _number("TUTOR_IDLE_CLOSE_HOURS", 6, 0, 168)
 # Extra host names the app may be reached under, comma-separated (e.g. a name on your home network).
 # Reached under any other name while it listens only on this computer, the app refuses the request.
 ALLOWED_HOSTS = [h.strip().lower() for h in os.environ.get("TUTOR_ALLOWED_HOSTS", "").split(",") if h.strip()]
+
+
+def _address(name: str) -> str | None:
+    value = os.environ.get(name, "").strip()
+    if value and not value.startswith(("https://", "http://127.0.0.1:")):
+        PROBLEMS.append(f"{name}={value!r} must be an address that begins with https://.")
+        return None
+    return value or None
+
+
+# What a day planner may read (see link.py), and is told of when it changes (see notice.py). All unset: nothing and nobody.
+# The subject it follows, by its id (the name of its folder), e.g. organic-chemistry.
+LINK_SUBJECT = os.environ.get("TUTOR_LINK_SUBJECT", "").strip() or None
+# This app's own address, for the links in what the planner reads.
+SITE = _address("TUTOR_SITE")
+# Where the planner takes a notice that something changed.
+NOTIFY_URL = _address("TUTOR_NOTIFY_URL")
+if NOTIFY_URL and not LINK_SUBJECT:
+    PROBLEMS.append("TUTOR_NOTIFY_URL is set, but not TUTOR_LINK_SUBJECT: which subject is it to be told of?")
