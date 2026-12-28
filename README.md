@@ -8,6 +8,8 @@ A local, spoken study tutor for any subject. You give it your study materials; i
 - **A shared whiteboard.** Problems, tables, working and drawings (T-accounts, journal entries, timelines, decision trees, charts, formulas) appear beside the conversation while the tutor talks about them, with boxes to fill in, choices to tap and steps to put in order.
 - **Honest progress.** Five statuses (Not started, In progress, Practised with support, Demonstrated, Retention confirmed). The tutor can't give you "Demonstrated" unless you solved a problem with no help, nor "Retention confirmed" unless you did it alone again at least a week later (two to six days when your exam is near). After that it asks again about once a month.
 
+Voice Tutor is free for anyone to use and change for themselves. Please don't sell it. It comes as is, with no guarantees.
+
 ## Requirements
 
 - Windows, Linux or a Mac with Apple silicon (M1 or later), with Python 3.12 or newer. (On an older Intel Mac one of the packages, `cryptography`, has no ready-made version to install.)
