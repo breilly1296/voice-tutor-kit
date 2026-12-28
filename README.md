@@ -10,26 +10,35 @@ A local, spoken study tutor for any subject. You give it your study materials; i
 
 ## Requirements
 
-- Windows, macOS or Linux with Python 3.11 or newer
+- Windows, Linux or a Mac with Apple silicon (M1 or later), with Python 3.12 or newer. (On an older Intel Mac one of the packages, `cryptography`, has no ready-made version to install.)
 - **A recent Chrome on a computer** (139 or later) for voice input: it recognises speech on the device, so your voice doesn't leave it (a language pack is downloaded once, the first time). Edge, Safari and Chrome on a phone can't do that yet: there you type, or allow the browser's online speech service (Settings; see Privacy).
 - Optional but recommended: an **ElevenLabs API key** for the tutor's voice (see Setup). Without it the tutor's replies are shown on screen but not spoken.
 - Claude API access (below). The tutor uses Claude Opus 5.5.
 
 ## Setup
 
-On this page on GitHub, press **Code**, then **Download ZIP**, unzip it somewhere it can stay, and open a terminal in that folder.
+On this page on GitHub, press **Code**, then **Download ZIP**, unzip it somewhere it can stay, and open a terminal in the folder that has `run.ps1` in it (on Windows that can be a folder inside one of the same name).
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-`requirements.txt` names exact versions: the set the tests were last run against. Its first lines say how to upgrade. (`run.ps1`, below, does all of this by itself, and installs the packages again when `requirements.txt` has changed.)
+On a Mac or Linux:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+The other commands on this page are written for Windows too: on a Mac or Linux, `.venv/bin/python` takes the place of `.\.venv\Scripts\python`.
+
+`requirements.txt` names exact versions: the set the tests were last run against. Its first lines say how to upgrade. (On Windows `run.ps1`, below, does all of this by itself, and installs the packages again when `requirements.txt` has changed.)
 
 **Credentials**, one of:
 
-- Sign in with Anthropic's CLI: `ant auth login` (a Claude Console account; usage is billed to that Console organization). On Windows, install `ant` with Go (`go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`) or use it inside WSL.
-- Or create an API key in the Claude Console and put it in a `.env` file in this folder: `ANTHROPIC_API_KEY=...` (see `.env.example`). Keep it in `.env` rather than a system-wide environment variable, which other tools such as Claude Code would also pick up.
+- Sign in with Anthropic's CLI: `ant auth login` (a Claude Console account; usage is billed to that Console organization). On Windows, install `ant` with Go (`go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`). A sign-in made inside WSL is only found by an app that runs inside WSL too.
+- Or create an API key in the [Claude Console](https://platform.claude.com/keys/api-keys), buy some credit there under [Billing](https://platform.claude.com/spending/billing), and put the key in a `.env` file in this folder: `ANTHROPIC_API_KEY=...` (see `.env.example`). The app reads that file when it starts. Keep it in `.env` rather than a system-wide environment variable, which other tools such as Claude Code would also pick up.
   - A personal key or a **service account key** both work. A service account key (created by an organization admin) acts as a service account instead of as you, so it keeps working if your user is removed from the organization, and its usage shows up under that service account.
   - If the key is scoped to the whole organization rather than one workspace, also set `ANTHROPIC_WORKSPACE_ID=wrkspc_...` (the workspace ID is on the Console's Workspaces page).
 
@@ -37,11 +46,17 @@ python -m venv .venv
 
 ## Run
 
+On Windows:
+
 ```powershell
-.\run.ps1
+powershell -ExecutionPolicy Bypass -File run.ps1
 ```
 
-or `.\.venv\Scripts\python -m tutor.server`, then open http://127.0.0.1:8765. `run.ps1` opens the browser by itself once the server answers. The server listens only on this computer, and answers only when it's opened as `127.0.0.1` or `localhost` (to reach it under another name, list that name in `TUTOR_ALLOWED_HOSTS`).
+(Windows doesn't run scripts unless it is told to: a plain `.\run.ps1` is refused on most computers. The same goes for `deploy.ps1`.) `run.ps1` opens the browser by itself once the server answers.
+
+On a Mac or Linux: `.venv/bin/python -m tutor.server`, then open http://127.0.0.1:8765 in Chrome.
+
+Keep the terminal open while you use the tutor. Ctrl+C in it stops the app. The server listens only on this computer, and answers only when it's opened as `127.0.0.1` or `localhost` (to reach it under another name, list that name in `TUTOR_ALLOWED_HOSTS`).
 
 Before it starts listening, the server checks its settings and that it can write to the data folder. If a setting is mistyped (`TUTOR_EFFORT=hihg`) or the folder can't be written to, it says which and stops, rather than failing on your first sentence.
 
@@ -313,7 +328,7 @@ The tutor can run as a private website on Google Cloud Run. Google's Identity-Aw
   ```
 - **Sign-in expiry:** when the IAP sign-in expires, the page opens a small window to renew it and retries the request.
 
-**Redeploy after a code change:** `.\deploy.ps1` with `-Project your-project-id` (needs the gcloud CLI signed in to the Google account that owns the project: `gcloud auth login`). It runs the offline tests first and doesn't deploy if one fails; `.\deploy.ps1 -SkipTests` deploys regardless. It asks before deploying when a session was used in the last quarter of an hour, since a reply that is being given could be cut off; `-Yes` skips the question.
+**Redeploy after a code change:** `.\deploy.ps1` with `-Project your-project-id` (needs the gcloud CLI signed in to the Google account that owns the project: `gcloud auth login`). It runs the offline tests first and doesn't deploy if one fails; `.\deploy.ps1 -SkipTests` deploys regardless. It asks before deploying when a session was used in the last quarter of an hour, since a reply that is being given could be cut off; `-Yes` skips the question. If a day planner reads a subject, give `-LinkSubject` and `-Planner` each time as well.
 
 **One-time setup** (put your own project's ID in place of `your-project-id` throughout; region `us-central1`):
 
@@ -370,7 +385,7 @@ gcloud run services add-iam-policy-binding tutor-link --project your-project-id 
   --member serviceAccount:<the planner's service account> --role roles/run.invoker
 ```
 
-**To end it:** disconnect it in the planner, `gcloud run services delete tutor-link`, and deploy with `-LinkSubject ""`.
+**To end it:** disconnect it in the planner, `gcloud run services delete tutor-link --project your-project-id --region us-central1`, and deploy without `-LinkSubject`.
 
 **Try it on this computer:** set `TUTOR_LINK_SUBJECT` and run `.\.venv\Scripts\python -m tutor.link`. It answers at the app's port plus one (http://127.0.0.1:8766/mcp), and only to this computer.
 
